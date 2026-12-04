@@ -22,6 +22,22 @@ async def lifespan(app: FastAPI):
     """
     print("[APIBridge AI] Initializing database tables...")
     init_db()
+    # Auto-seed sample services if database is clean/empty
+    from .database.db import get_db
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) AS cnt FROM apis")
+    if c.fetchone()["cnt"] == 0:
+        print("[APIBridge AI] Empty database detected. Auto-seeding 3 sample services...")
+        conn.close()
+        from .routes.apis import seed_database
+        try:
+            seed_database()
+            print("[APIBridge AI] Sample services ready!")
+        except Exception as e:
+            print("[APIBridge AI] Auto-seed note:", e)
+    else:
+        conn.close()
     print("[APIBridge AI] Database ready!")
     yield
     print("[APIBridge AI] Server shutting down.")

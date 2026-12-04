@@ -10,12 +10,20 @@ from typing import Optional, List, Dict, Any
 class ApiCreate(BaseModel):
     name: str = Field(..., description="Unique name of the API (e.g. Users Service)")
     description: Optional[str] = Field(None, description="Optional brief description")
+    base_url: Optional[str] = Field(None, description="Optional upstream base URL (e.g. https://api.example.com). Leave empty to use built-in mock contract server.")
+
+
+class ApiUpdate(BaseModel):
+    name: Optional[str] = Field(None, description="Updated API name")
+    description: Optional[str] = Field(None, description="Updated brief description")
+    base_url: Optional[str] = Field(None, description="Updated upstream base URL (empty string clears it back to mock mode)")
 
 
 class ApiResponse(BaseModel):
     id: int
     name: str
     description: Optional[str] = None
+    base_url: Optional[str] = None
     created_at: str
     version_count: int = 0
 

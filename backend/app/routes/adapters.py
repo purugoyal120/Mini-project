@@ -14,6 +14,7 @@ from ..schemas.models import (
     AdapterUpdateRequest,
 )
 from ..services.adapter_service import generate_adapter_for_changes
+from ..services.proxy_service import validate_adapter_ast
 
 router = APIRouter(prefix="/api/adapters", tags=["AI Adapter Generator"])
 
@@ -285,8 +286,13 @@ def reject_adapter(adapter_id: int):
 @router.put("/{adapter_id}", response_model=AdapterResponse)
 def update_adapter_code(adapter_id: int, payload: AdapterUpdateRequest):
     """
-    Allows the developer to edit and customize the adapter Python code before approving it.
+    Allows the developer to edit and AST-validate the adapter Python code before deploying it.
     """
+    try:
+        validate_adapter_ast(payload.adapter_code)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Adapter security/syntax validation failed: {str(e)}")
+
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute(

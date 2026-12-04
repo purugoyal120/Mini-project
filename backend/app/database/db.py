@@ -41,9 +41,16 @@ def init_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL UNIQUE,
         description TEXT,
+        base_url TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     """)
+
+    # Ensure base_url column exists if table was created in older schema
+    try:
+        cursor.execute("ALTER TABLE apis ADD COLUMN base_url TEXT")
+    except Exception:
+        pass
 
     # Table 2: Versioned OpenAPI/Swagger specifications
     cursor.execute("""

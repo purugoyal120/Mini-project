@@ -1,10 +1,12 @@
 """
 APIBridge AI - AI Adapter Code Generation Service
-Uses Groq API or OpenAI API to generate Python adapter transformation code.
-Includes an intelligent deterministic code generator fallback when no API key is set.
+Supports Groq (Llama 3.3) or OpenAI (GPT-4o-mini) to generate Python adapter transformation code.
+Includes a deterministic code generator fallback supporting path rewrites,
+bidirectional request/response field mappings, nested objects, and query parameters.
 """
 
 import os
+import re
 import json
 import httpx
 from typing import Dict, Any, Tuple, Optional
@@ -24,17 +26,17 @@ Write a clean, self-contained Python adapter module that translates between the 
 The code must contain two functions:
 1. `transform_request(path: str, method: str, headers: dict, query_params: dict, body: dict) -> tuple`
    - Maps the old path to the new path (e.g. '{old_endpoint}' -> '{new_endpoint}').
-   - Modifies any query parameters or body payloads if needed.
+   - Translates any changed query parameters or request body fields.
    - Returns (new_path, method, headers, query_params, body).
 
 2. `transform_response(status_code: int, response_data: dict) -> dict`
    - Converts the new response payload back into the old schema expected by legacy clients.
-   - (e.g. maps 'full_name' back to 'name').
+   - Maps renamed/restructured fields recursively so old clients continue to work.
 
 Requirements:
-- Return ONLY valid Python code inside standard markdown python block.
+- Return ONLY valid Python code inside a standard markdown python block.
+- Do not use os, subprocess, sys, eval, exec, or open.
 - Keep the code beginner-friendly and clean.
-- Include concise comments explaining the transformation.
 """
 
 
@@ -43,12 +45,16 @@ def generate_deterministic_adapter(
     new_endpoint: str,
     method: str,
     field_mappings: Dict[str, str],
+    request_field_mappings: Optional[Dict[str, str]] = None,
+    query_param_mappings: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, str]:
     """
-    Generates a production-ready, beginner-friendly Python adapter code deterministically.
-    Used directly or as an instant offline fallback for zero-downtime development.
+    Generates production-ready, AST-safe Python adapter code deterministically.
+    Supports path rewrites, request body mappings, query param mappings, and recursive response mapping.
     """
-    mappings_repr = json.dumps(field_mappings, indent=4)
+    resp_map_repr = json.dumps(field_mappings or {}, indent=4)
+    req_map_repr = json.dumps(request_field_mappings or {}, indent=4)
+    qp_map_repr = json.dumps(query_param_mappings or {}, indent=4)
 
     adapter_code = f'''"""
 APIBridge Dynamic Adapter
@@ -59,47 +65,64 @@ New Endpoint: {method} {new_endpoint}
 
 from typing import Any
 
-# Field mapping between new API response fields and legacy client fields
-RESPONSE_FIELD_MAP = {mappings_repr}
+# New API response field -> legacy client response field
+RESPONSE_FIELD_MAP = {resp_map_repr}
+
+# Legacy request body field -> new API request body field
+REQUEST_FIELD_MAP = {req_map_repr}
+
+# Legacy query parameter -> new API query parameter
+QUERY_PARAM_MAP = {qp_map_repr}
 
 
-def transform_request(path: str, method: str, headers: dict = None, query_params: dict = None, body: dict = None):
+def transform_request(path: str, method: str, headers: dict = None, query_params: dict = None, body: Any = None):
     """
-    Translates legacy client request parameters to the new API specification.
+    Translates legacy client route, query parameters, and request body to the modern API specification.
     """
     headers = dict(headers or {{}})
     query_params = dict(query_params or {{}})
-    body = dict(body or {{}}) if body else {{}}
 
     # 1. Rewrite endpoint path if calling the legacy route
     target_path = "{new_endpoint}" if path == "{old_endpoint}" else path
+
+    # 2. Rewrite renamed query parameters
+    for old_qp, new_qp in QUERY_PARAM_MAP.items():
+        if old_qp in query_params and new_qp not in query_params:
+            query_params[new_qp] = query_params.pop(old_qp)
+
+    # 3. Rewrite request body fields (POST/PUT/PATCH)
+    if isinstance(body, dict):
+        transformed_body = dict(body)
+        for old_f, new_f in REQUEST_FIELD_MAP.items():
+            if old_f in transformed_body and new_f not in transformed_body:
+                transformed_body[new_f] = transformed_body.pop(old_f)
+        body = transformed_body
 
     return target_path, method, headers, query_params, body
 
 
 def transform_response(status_code: int, response_data: Any):
     """
-    Translates the new API response back into the legacy format expected by existing clients.
+    Translates the modern API response back into the legacy schema recursively.
     """
     if isinstance(response_data, dict):
-        transformed = dict(response_data)
-        # Apply field renames (e.g., 'full_name' -> 'name')
+        transformed = {{}}
+        for k, v in response_data.items():
+            transformed[k] = transform_response(status_code, v)
         for new_field, old_field in RESPONSE_FIELD_MAP.items():
             if new_field in transformed and old_field not in transformed:
                 transformed[old_field] = transformed[new_field]
         return transformed
 
     elif isinstance(response_data, list):
-        # If response is a list of items, transform each element
         return [transform_response(status_code, item) for item in response_data]
 
     return response_data
 '''
 
     explanation = (
-        f"This adapter intercepts requests sent to '{old_endpoint}' and seamlessly redirects them to '{new_endpoint}'. "
-        f"When the new service responds, the adapter maps the new fields ({list(field_mappings.keys())}) back to "
-        f"the legacy fields ({list(field_mappings.values())}) so old client code continues to operate without errors."
+        f"This adapter intercepts requests sent to '{old_endpoint}' and routes them to '{new_endpoint}'. "
+        f"Request field mappings: {request_field_mappings or {}}; response mappings: {field_mappings or {}}."
     )
 
     return adapter_code.strip(), explanation
@@ -112,19 +135,23 @@ def call_llm_for_adapter(
     changes_summary: str,
 ) -> Optional[Tuple[str, str]]:
     """
-    Calls Groq API (or OpenAI API) if an API key is configured.
-    Returns (code, explanation) or None if not configured/failed.
+    Calls Groq API or OpenAI API if configured via environment variables.
+    Validates returned Python code against the AST sandbox before returning.
     """
-    api_key = GROQ_API_KEY or os.getenv("GROQ_API_KEY")
-    api_url = "https://api.groq.com/openai/v1/chat/completions"
-    model = "llama-3.3-70b-versatile"
+    groq_key = GROQ_API_KEY or os.getenv("GROQ_API_KEY", "")
+    openai_key = OPENAI_API_KEY or os.getenv("OPENAI_API_KEY", "")
 
-    if not api_key:
-        api_key = OPENAI_API_KEY or os.getenv("OPENAI_API_KEY")
+    if groq_key:
+        api_key = groq_key
+        api_url = "https://api.groq.com/openai/v1/chat/completions"
+        model = "llama-3.3-70b-versatile"
+        provider = "Groq"
+    elif openai_key:
+        api_key = openai_key
         api_url = "https://api.openai.com/v1/chat/completions"
         model = "gpt-4o-mini"
-
-    if not api_key:
+        provider = "OpenAI"
+    else:
         return None
 
     prompt = PROMPT_TEMPLATE.format(
@@ -142,10 +169,7 @@ def call_llm_for_adapter(
         payload = {
             "model": model,
             "messages": [
-                {
-                    "role": "system",
-                    "content": "You are APIBridge AI, a code generation specialist for API compatibility adapters.",
-                },
+                {"role": "system", "content": "You write clean, AST-safe Python API proxy adapter code."},
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.2,
@@ -157,17 +181,19 @@ def call_llm_for_adapter(
                 data = resp.json()
                 raw_text = data["choices"][0]["message"]["content"]
 
-                # Extract code from markdown block
                 code = raw_text
                 if "```python" in raw_text:
                     code = raw_text.split("```python")[1].split("```")[0].strip()
                 elif "```" in raw_text:
                     code = raw_text.split("```")[1].split("```")[0].strip()
 
-                explanation = f"AI generated adapter using {model}. Automatically bridges {old_endpoint} to {new_endpoint}."
+                from .proxy_service import validate_adapter_ast
+                validate_adapter_ast(code)
+
+                explanation = f"AI generated adapter using {provider} ({model}). Automatically bridges {old_endpoint} to {new_endpoint}."
                 return code, explanation
     except Exception as e:
-        print(f"[AdapterService] LLM call failed, falling back to deterministic generator: {e}")
+        print(f"[AdapterService] LLM call/validation failed, using deterministic generator: {e}")
 
     return None
 
@@ -180,14 +206,11 @@ def generate_adapter_for_changes(
     custom_field_mappings: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, str]:
     """
-    Main entry point: Attempts AI generation via Groq/OpenAI, and gracefully falls back
-    to our deterministic generator to guarantee working, compilation-tested code.
-    Supports arbitrary dynamic endpoints and field renames.
+    Main entry point: Extracts bidirectional response and request field mappings from diffs,
+    attempts live LLM generation (Groq/OpenAI), and falls back to the deterministic generator.
     """
-    import re
-    import json
-
-    field_mappings: Dict[str, str] = dict(custom_field_mappings or {})
+    resp_mappings: Dict[str, str] = dict(custom_field_mappings or {})
+    req_mappings: Dict[str, str] = {}
     summary_lines = []
 
     for ch in changes:
@@ -199,31 +222,36 @@ def generate_adapter_for_changes(
             except Exception:
                 details = {}
 
-        if ch.get("change_type") in ("FIELD_RENAMED",):
+        if ch.get("change_type") == "FIELD_RENAMED":
             old_f = details.get("old_field")
             new_f = details.get("new_field")
+            loc = details.get("location", "response")
             if old_f and new_f:
-                field_mappings[new_f] = old_f
+                if loc == "request":
+                    req_mappings[old_f] = new_f
+                else:
+                    resp_mappings[new_f] = old_f
 
-        # Also extract via regex from description if details dict was omitted
         desc = ch.get("description", "")
         if "was renamed to" in desc:
             match = re.search(r"field\s+'([^']+)'\s+was renamed to\s+'([^']+)'", desc, re.IGNORECASE)
             if match:
                 old_f, new_f = match.group(1), match.group(2)
-                field_mappings[new_f] = old_f
+                if "request" in desc.lower():
+                    req_mappings.setdefault(old_f, new_f)
+                else:
+                    resp_mappings.setdefault(new_f, old_f)
 
-    # Known fallback heuristics for default demo templates if no explicit diff fields found
-    if not field_mappings:
+    # Known fallback heuristics if no explicit diff fields were persisted
+    if not resp_mappings:
         if old_endpoint in ("/users", "users"):
-            field_mappings["full_name"] = "name"
+            resp_mappings["full_name"] = "name"
         elif old_endpoint in ("/products", "products"):
-            field_mappings["item_name"] = "title"
+            resp_mappings["item_name"] = "title"
         elif old_endpoint in ("/accounts", "accounts"):
-            field_mappings["wallet_id"] = "acc_no"
-            field_mappings["client_name"] = "holder"
+            resp_mappings["wallet_id"] = "acc_no"
+            resp_mappings["client_name"] = "holder"
 
-    # 1. Try Live LLM (Groq / OpenAI)
     ai_result = call_llm_for_adapter(
         old_endpoint=old_endpoint,
         new_endpoint=new_endpoint,
@@ -234,10 +262,10 @@ def generate_adapter_for_changes(
     if ai_result:
         return ai_result
 
-    # 2. Resilient Deterministic Generator
     return generate_deterministic_adapter(
         old_endpoint=old_endpoint,
         new_endpoint=new_endpoint,
         method=method,
-        field_mappings=field_mappings,
+        field_mappings=resp_mappings,
+        request_field_mappings=req_mappings,
     )

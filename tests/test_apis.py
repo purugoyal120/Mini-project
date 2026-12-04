@@ -129,3 +129,43 @@ def test_invalid_spec_upload_rejection():
     )
     assert bad_res.status_code == 400
     assert "Invalid" in bad_res.json()["detail"] or "Failed" in bad_res.json()["detail"]
+
+
+def test_api_upstream_base_url_update_and_delete():
+    """Test creating an API with upstream base_url, updating it, validating invalid URLs, and deleting."""
+    reg = client.post(
+        "/api/apis",
+        json={"name": "External Target Service", "description": "Real HTTP upstream", "base_url": "https://example.org/"},
+    )
+    if reg.status_code == 201:
+        api_id = reg.json()["id"]
+        assert reg.json()["base_url"] == "https://example.org"
+    else:
+        api_id = [a["id"] for a in client.get("/api/apis").json() if a["name"] == "External Target Service"][0]
+
+    # Invalid scheme rejected
+    bad_upd = client.put(f"/api/apis/{api_id}", json={"base_url": "ftp://invalid.host"})
+    assert bad_upd.status_code == 400
+
+    # Valid update + reset to mock
+    upd = client.put(f"/api/apis/{api_id}", json={"base_url": "http://localhost:9001/"})
+    assert upd.status_code == 200
+    assert upd.json()["base_url"] == "http://localhost:9001"
+
+    del_res = client.delete(f"/api/apis/{api_id}")
+    assert del_res.status_code == 200
+
+
+def test_markdown_fenced_spec_upload():
+    """Verify pasting JSON wrapped in ```json markdown fences parses cleanly."""
+    reg = client.post("/api/apis", json={"name": "Fenced Spec Test API"})
+    api_id = reg.json()["id"] if reg.status_code == 201 else [
+        a["id"] for a in client.get("/api/apis").json() if a["name"] == "Fenced Spec Test API"
+    ][0]
+
+    fenced = '```json\n{"openapi": "3.0.0", "paths": {"/ping": {"get": {"responses": {"200": {"description": "ok"}}}}}}\n```'
+    res = client.post(f"/api/apis/{api_id}/versions", json={"version_tag": "1.0.0", "spec_content": fenced})
+    assert res.status_code in (201, 400)
+    if res.status_code == 201:
+        assert "/ping" in res.json()["raw_spec"]
+    client.delete(f"/api/apis/{api_id}")

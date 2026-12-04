@@ -141,3 +141,94 @@ def test_non_breaking_new_endpoint():
     assert len(changes) == 1
     assert changes[0]["severity"] == ChangeSeverity.NON_BREAKING
     assert changes[0]["change_type"] == ChangeType.ENDPOINT_ADDED
+
+
+def test_ref_and_request_body_diff_detection():
+    """Verify $ref schema resolution, requestBody diffs, and multi-field same-type renames."""
+    old_spec = {
+        "openapi": "3.0.0",
+        "paths": {
+            "/accounts": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/AccountIn"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/AccountOut"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "AccountIn": {
+                    "type": "object",
+                    "properties": {"holder": {"type": "string"}}
+                },
+                "AccountOut": {
+                    "type": "object",
+                    "properties": {"acc_no": {"type": "integer"}, "holder": {"type": "string"}}
+                }
+            }
+        }
+    }
+    new_spec = {
+        "openapi": "3.0.0",
+        "paths": {
+            "/wallets": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/WalletIn"}
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {"$ref": "#/components/schemas/WalletOut"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "components": {
+            "schemas": {
+                "WalletIn": {
+                    "type": "object",
+                    "properties": {"client_name": {"type": "string"}}
+                },
+                "WalletOut": {
+                    "type": "object",
+                    "properties": {"wallet_id": {"type": "integer"}, "client_name": {"type": "string"}}
+                }
+            }
+        }
+    }
+
+    changes = compare_specs(old_spec, new_spec)
+    field_renames = [c for c in changes if c["change_type"] == ChangeType.FIELD_RENAMED]
+    req_renames = [c for c in field_renames if c["details"].get("location") == "request"]
+    resp_renames = [c for c in field_renames if c["details"].get("location") == "response"]
+
+    assert len(req_renames) == 1
+    assert req_renames[0]["details"]["old_field"] == "holder"
+    assert req_renames[0]["details"]["new_field"] == "client_name"
+
+    assert len(resp_renames) == 2
+    mapped = {c["details"]["old_field"]: c["details"]["new_field"] for c in resp_renames}
+    assert mapped == {"acc_no": "wallet_id", "holder": "client_name"}

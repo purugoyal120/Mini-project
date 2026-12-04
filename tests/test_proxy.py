@@ -86,3 +86,104 @@ def test_proxy_pass_through_when_no_adapter():
     res = client.get(f"/proxy/{api_id}/customers")
     assert res.status_code == 200
     assert res.headers.get("x-apibridge-proxied") == "false"
+
+
+def test_bidirectional_post_request_and_response_proxy():
+    """
+    Tests end-to-end POST request body field translation AND response field restoration
+    using the dynamic mock engine on a custom registered service.
+    """
+    import json
+
+    reg = client.post("/api/apis", json={"name": "Orders Bidirectional API"})
+    api_id = reg.json()["id"] if reg.status_code == 201 else [
+        a["id"] for a in client.get("/api/apis").json() if a["name"] == "Orders Bidirectional API"
+    ][0]
+
+    v1_spec = {
+        "openapi": "3.0.0",
+        "paths": {
+            "/orders": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {"product_title": {"type": "string"}},
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"order_name": {"type": "string"}},
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        },
+    }
+    v2_spec = {
+        "openapi": "3.0.0",
+        "paths": {
+            "/purchases": {
+                "post": {
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {"item_title": {"type": "string"}},
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"purchase_name": {"type": "string", "example": "Mechanical Keyboard"}},
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        },
+    }
+
+    v1_res = client.post(f"/api/apis/{api_id}/versions", json={"version_tag": "1.0.0", "spec_content": json.dumps(v1_spec)})
+    v2_res = client.post(f"/api/apis/{api_id}/versions", json={"version_tag": "2.0.0", "spec_content": json.dumps(v2_spec)})
+    versions = client.get(f"/api/apis/{api_id}/versions").json()
+    v1_id = v1_res.json()["id"] if v1_res.status_code == 201 else [v["id"] for v in versions if v["version_tag"] == "1.0.0"][0]
+    v2_id = v2_res.json()["id"] if v2_res.status_code == 201 else [v["id"] for v in versions if v["version_tag"] == "2.0.0"][0]
+
+    diff_res = client.post("/api/changes/diff", json={"api_id": api_id, "old_version_id": v1_id, "new_version_id": v2_id})
+    assert diff_res.status_code == 200
+
+    gen_res = client.post(
+        "/api/adapters/generate",
+        json={"api_id": api_id, "old_endpoint": "/orders", "new_endpoint": "/purchases", "method": "POST"},
+    )
+    assert gen_res.status_code == 201
+    adapter_id = gen_res.json()["id"]
+    assert client.post(f"/api/adapters/{adapter_id}/approve").status_code == 200
+
+    proxy_res = client.post(f"/proxy/{api_id}/orders", json={"product_title": "Mechanical Keyboard"})
+    assert proxy_res.status_code == 200
+    data = proxy_res.json()
+    # Verified request body translated 'product_title' -> 'item_title' and response restored 'order_name'!
+    assert data.get("item_title") == "Mechanical Keyboard"
+    assert data.get("order_name") == "Mechanical Keyboard"
+    assert proxy_res.headers.get("x-apibridge-target-path") == "/purchases"

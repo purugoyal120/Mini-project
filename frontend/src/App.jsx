@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
@@ -17,25 +17,39 @@ export default function App() {
   const [diffResult, setDiffResult] = useState(null);
   const [adapters, setAdapters] = useState([]);
   const [selectedAdapter, setSelectedAdapter] = useState(null);
+  const [editedAdapterCode, setEditedAdapterCode] = useState('');
   const [testRuns, setTestRuns] = useState([]);
   const [testSummary, setTestSummary] = useState({ pass_rate: 100, total_runs: 0 });
   const [loading, setLoading] = useState(false);
   const [notification, setNotification] = useState(null);
 
-  // Modal / Spec Viewer
+  // Raw Spec Modal
   const [specViewerContent, setSpecViewerContent] = useState(null);
 
-  // Form States
+  // Registration & Upload Forms
   const [newApiName, setNewApiName] = useState('');
   const [newApiDesc, setNewApiDesc] = useState('');
+  const [newApiBaseUrl, setNewApiBaseUrl] = useState('');
+  const [editBaseUrl, setEditBaseUrl] = useState('');
   const [uploadVersionTag, setUploadVersionTag] = useState('');
   const [uploadSpecContent, setUploadSpecContent] = useState('');
+  const [uploadFile, setUploadFile] = useState(null);
+  const [uploadFeedback, setUploadFeedback] = useState(null);
+  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef(null);
   const [diffOldVer, setDiffOldVer] = useState('');
   const [diffNewVer, setDiffNewVer] = useState('');
+
+  // Custom Adapter Synthesis Form
+  const [customOldEp, setCustomOldEp] = useState('');
+  const [customNewEp, setCustomNewEp] = useState('');
+  const [customMethod, setCustomMethod] = useState('GET');
+  const [customMappingsStr, setCustomMappingsStr] = useState('');
 
   // Dual Proxy Tester States
   const [proxyMethod, setProxyMethod] = useState('GET');
   const [proxyPath, setProxyPath] = useState('/users');
+  const [proxyBody, setProxyBody] = useState('');
   const [directResponse, setDirectResponse] = useState(null);
   const [directLoading, setDirectLoading] = useState(false);
   const [proxyResponse, setProxyResponse] = useState(null);
@@ -43,7 +57,7 @@ export default function App() {
 
   const notify = (msg, type = 'success') => {
     setNotification({ msg, type });
-    setTimeout(() => setNotification(null), 3500);
+    setTimeout(() => setNotification(null), 4000);
   };
 
   useEffect(() => {
@@ -56,7 +70,7 @@ export default function App() {
         fetch('/api/dashboard/stats').then(r => r.json()),
         fetch('/api/apis').then(r => r.json()),
         fetch('/api/adapters').then(r => r.json()),
-        fetch('/api/tests/runs?limit=10').then(r => r.json()),
+        fetch('/api/tests/runs?limit=15').then(r => r.json()),
         fetch('/api/tests/summary').then(r => r.json()),
       ]);
       setStats(statsRes);
@@ -68,47 +82,75 @@ export default function App() {
       if (apisRes.length > 0 && !apisRes.find(a => a.id.toString() === selectedApiId)) {
         setSelectedApiId(apisRes[0].id.toString());
       }
-      if (adpRes.length > 0 && !selectedAdapter) {
-        setSelectedAdapter(adpRes[0]);
-      }
     } catch (err) {
       console.error('Failed to load dashboard data:', err);
     }
   };
 
+  // Fetch versions & reset per-service viewer state ONLY when selectedApiId changes
   useEffect(() => {
-    if (selectedApiId) {
-      fetch(`/api/apis/${selectedApiId}/versions`)
-        .then(r => r.json())
-        .then(data => {
-          setVersions(data);
-          if (data.length >= 2) {
-            setDiffOldVer(data[data.length - 1].id.toString());
-            setDiffNewVer(data[0].id.toString());
-          }
-        });
-
-      // Update proxy path based on active service
-      const adp = adapters.find(a => a.api_id.toString() === selectedApiId.toString());
-      if (adp) {
-        setProxyPath(adp.old_endpoint);
-      } else if (selectedApiId === '2') {
-        setProxyPath('/products');
-      } else if (selectedApiId === '3') {
-        setProxyPath('/accounts');
-      } else {
-        setProxyPath('/users');
-      }
-
-      setDirectResponse(null);
-      setProxyResponse(null);
+    if (!selectedApiId) {
+      setVersions([]);
+      setDiffOldVer('');
+      setDiffNewVer('');
+      return;
     }
-  }, [selectedApiId, adapters]);
+    fetch(`/api/apis/${selectedApiId}/versions`)
+      .then(r => r.json())
+      .then(data => {
+        setVersions(data);
+        if (data.length >= 2) {
+          setDiffOldVer(data[data.length - 1].id.toString());
+          setDiffNewVer(data[0].id.toString());
+        } else if (data.length === 1) {
+          setDiffOldVer(data[0].id.toString());
+          setDiffNewVer(data[0].id.toString());
+        } else {
+          setDiffOldVer('');
+          setDiffNewVer('');
+        }
+      })
+      .catch(() => setVersions([]));
+
+    setDirectResponse(null);
+    setProxyResponse(null);
+    setDiffResult(null);
+    setUploadFeedback(null);
+  }, [selectedApiId]);
+
+  // Keep adapter selection, target base_url input, and proxyPath synced when apis/adapters update
+  useEffect(() => {
+    if (!selectedApiId) return;
+    const apiObj = apis.find(a => a.id.toString() === selectedApiId.toString());
+    setEditBaseUrl(apiObj?.base_url || '');
+
+    const serviceAdapters = adapters.filter(a => a.api_id.toString() === selectedApiId.toString());
+    const preferred = serviceAdapters.find(a => a.status === 'APPROVED') || serviceAdapters[0] || null;
+    setSelectedAdapter(preferred);
+    setEditedAdapterCode(preferred?.adapter_code || '');
+
+    if (preferred) {
+      setProxyPath(preferred.old_endpoint);
+    } else if (selectedApiId === '2') {
+      setProxyPath('/products');
+    } else if (selectedApiId === '3') {
+      setProxyPath('/accounts');
+    } else if (selectedApiId === '1') {
+      setProxyPath('/users');
+    } else {
+      setProxyPath('');
+    }
+  }, [selectedApiId, adapters, apis]);
+
+  useEffect(() => {
+    setEditedAdapterCode(selectedAdapter?.adapter_code || '');
+  }, [selectedAdapter]);
 
   const currentApi = apis.find(a => a.id.toString() === selectedApiId?.toString()) || {
     name: 'No Service Selected',
     id: selectedApiId,
-    description: ''
+    description: '',
+    base_url: null
   };
 
   const activeApprovedAdapter = adapters.find(
@@ -120,18 +162,26 @@ export default function App() {
 
   const handleRegisterApi = async (e) => {
     e.preventDefault();
-    if (!newApiName.trim()) return;
+    if (!newApiName.trim()) {
+      notify('Please provide a service name', 'error');
+      return;
+    }
     try {
       const res = await fetch('/api/apis', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: newApiName.trim(), description: newApiDesc.trim() }),
+        body: JSON.stringify({
+          name: newApiName.trim(),
+          description: newApiDesc.trim() || null,
+          base_url: newApiBaseUrl.trim() || null,
+        }),
       });
       if (res.ok) {
         const created = await res.json();
         notify(`Service '${created.name}' registered (ID: ${created.id})`);
         setNewApiName('');
         setNewApiDesc('');
+        setNewApiBaseUrl('');
         await fetchDashboardData();
         setSelectedApiId(created.id.toString());
       } else {
@@ -143,31 +193,134 @@ export default function App() {
     }
   };
 
-  const handleUploadSpec = async (e) => {
+  const handleUpdateUpstreamUrl = async (e) => {
     e.preventDefault();
-    if (!selectedApiId || !uploadVersionTag || !uploadSpecContent) {
-      notify('Please provide version tag and specification content', 'error');
-      return;
-    }
+    if (!selectedApiId) return;
     try {
-      const res = await fetch(`/api/apis/${selectedApiId}/versions`, {
-        method: 'POST',
+      const res = await fetch(`/api/apis/${selectedApiId}`, {
+        method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ version_tag: uploadVersionTag.trim(), spec_content: uploadSpecContent.trim() }),
+        body: JSON.stringify({ base_url: editBaseUrl.trim() }),
       });
       if (res.ok) {
-        notify(`Version ${uploadVersionTag} uploaded and indexed`);
-        setUploadVersionTag('');
-        setUploadSpecContent('');
+        notify(editBaseUrl.trim() ? `Upstream URL updated to ${editBaseUrl.trim()}` : 'Switched back to built-in Mock Engine');
         fetchDashboardData();
-        const vRes = await fetch(`/api/apis/${selectedApiId}/versions`).then(r => r.json());
-        setVersions(vRes);
       } else {
         const err = await res.json();
-        notify(err.detail || 'Upload failed', 'error');
+        notify(err.detail || 'Update failed', 'error');
       }
     } catch {
-      notify('Upload request failed', 'error');
+      notify('Failed to update upstream URL', 'error');
+    }
+  };
+
+  const handleDeleteCurrentApi = async () => {
+    if (!selectedApiId) return;
+    if (!window.confirm(`Delete '${currentApi.name}' and all its versions/adapters?`)) return;
+    try {
+      const res = await fetch(`/api/apis/${selectedApiId}`, { method: 'DELETE' });
+      if (res.ok) {
+        notify(`Deleted service '${currentApi.name}'`);
+        setSelectedApiId('');
+        await fetchDashboardData();
+      } else {
+        const err = await res.json();
+        notify(err.detail || 'Delete failed', 'error');
+      }
+    } catch {
+      notify('Failed to delete service', 'error');
+    }
+  };
+
+  const handleUploadSpec = async (e) => {
+    e.preventDefault();
+    setUploadFeedback(null);
+    if (!selectedApiId) {
+      const msg = 'Please select or register an API service first.';
+      setUploadFeedback({ type: 'error', msg });
+      notify(msg, 'error');
+      return;
+    }
+    if (!uploadVersionTag.trim()) {
+      const msg = 'Please enter a Version Tag (e.g. 1.0.0 or 2.0.0).';
+      setUploadFeedback({ type: 'error', msg });
+      notify(msg, 'error');
+      return;
+    }
+
+    setUploading(true);
+    try {
+      let res;
+      if (uploadFile) {
+        const formData = new FormData();
+        formData.append('version_tag', uploadVersionTag.trim());
+        formData.append('file', uploadFile);
+        res = await fetch(`/api/apis/${selectedApiId}/versions/upload-file`, {
+          method: 'POST',
+          body: formData,
+        });
+      } else {
+        if (!uploadSpecContent.trim()) {
+          const msg = 'Paste OpenAPI JSON/YAML content or select a .json/.yaml file.';
+          setUploadFeedback({ type: 'error', msg });
+          notify(msg, 'error');
+          return;
+        }
+        res = await fetch(`/api/apis/${selectedApiId}/versions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ version_tag: uploadVersionTag.trim(), spec_content: uploadSpecContent.trim() }),
+        });
+      }
+
+      if (res.ok) {
+        const tag = uploadVersionTag.trim();
+        const msg = `Version '${tag}' uploaded and indexed for ${currentApi.name}.`;
+        setUploadFeedback({ type: 'success', msg });
+        notify(msg);
+        setUploadVersionTag('');
+        setUploadSpecContent('');
+        setUploadFile(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+
+        const vRes = await fetch(`/api/apis/${selectedApiId}/versions`).then(r => r.json());
+        setVersions(vRes);
+        if (vRes.length >= 2) {
+          setDiffOldVer(vRes[vRes.length - 1].id.toString());
+          setDiffNewVer(vRes[0].id.toString());
+        }
+        await fetchDashboardData();
+      } else {
+        let errDetail = 'Upload failed';
+        try {
+          const err = await res.json();
+          errDetail = err.detail || errDetail;
+        } catch {
+          errDetail = `Server error (HTTP ${res.status})`;
+        }
+        setUploadFeedback({ type: 'error', msg: errDetail });
+        notify(errDetail, 'error');
+      }
+    } catch {
+      const msg = 'Upload request failed — check that the backend server is running.';
+      setUploadFeedback({ type: 'error', msg });
+      notify(msg, 'error');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleInspectSpec = async (versionId, versionTag) => {
+    try {
+      const res = await fetch(`/api/apis/${selectedApiId}/versions/${versionId}`);
+      if (res.ok) {
+        const data = await res.json();
+        setSpecViewerContent({ tag: versionTag, spec: data.raw_spec });
+      } else {
+        notify('Could not load contract content', 'error');
+      }
+    } catch {
+      notify('Failed to load spec', 'error');
     }
   };
 
@@ -203,25 +356,29 @@ export default function App() {
     }
   };
 
-  const handleGenerateAdapterDynamic = async (oldEp, newEp, method = 'GET') => {
+  const handleGenerateAdapterDynamic = async (oldEp, newEp, method = 'GET', fieldMappings = null) => {
     setLoading(true);
     try {
+      const payload = {
+        api_id: parseInt(selectedApiId),
+        old_endpoint: oldEp,
+        new_endpoint: newEp,
+        method: method,
+      };
+      if (fieldMappings) {
+        payload.field_mappings = fieldMappings;
+      }
       const res = await fetch('/api/adapters/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          api_id: parseInt(selectedApiId),
-          old_endpoint: oldEp,
-          new_endpoint: newEp,
-          method: method,
-        }),
+        body: JSON.stringify(payload),
       });
       if (res.ok) {
         const adp = await res.json();
         setSelectedAdapter(adp);
         notify(`Synthesized Adapter #${adp.id}: ${adp.old_endpoint} → ${adp.new_endpoint}`);
         setActiveTab('adapters');
-        fetchDashboardData();
+        await fetchDashboardData();
       } else {
         const err = await res.json();
         notify(err.detail || 'Failed to generate adapter', 'error');
@@ -230,6 +387,28 @@ export default function App() {
       notify('Adapter generation error', 'error');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleSaveAdapterCode = async () => {
+    if (!selectedAdapter) return;
+    try {
+      const res = await fetch(`/api/adapters/${selectedAdapter.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adapter_code: editedAdapterCode }),
+      });
+      if (res.ok) {
+        const updated = await res.json();
+        setSelectedAdapter(updated);
+        notify(`Adapter #${updated.id} saved & passed AST security validation`);
+        fetchDashboardData();
+      } else {
+        const err = await res.json();
+        notify(err.detail || 'Code validation failed', 'error');
+      }
+    } catch {
+      notify('Failed to save adapter code', 'error');
     }
   };
 
@@ -247,13 +426,28 @@ export default function App() {
     }
   };
 
+  const handleRejectAdapter = async (adapterId) => {
+    try {
+      const res = await fetch(`/api/adapters/${adapterId}/reject`, { method: 'POST' });
+      if (res.ok) {
+        const updated = await res.json();
+        notify(`Adapter #${adapterId} rejected and deactivated`);
+        setSelectedAdapter(updated);
+        fetchDashboardData();
+      }
+    } catch {
+      notify('Reject request failed', 'error');
+    }
+  };
+
   const handleTriggerTests = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/tests/run', { method: 'POST' });
+      const url = selectedApiId ? `/api/tests/run?api_id=${selectedApiId}` : '/api/tests/run';
+      const res = await fetch(url, { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
-        notify(`Test Suite Passed (${data.pass_rate_percent}%)`);
+        notify(`Test Suite Complete: ${data.passed}/${data.total_tests} Passed (${data.pass_rate_percent}%)`, data.failed > 0 ? 'error' : 'success');
         fetchDashboardData();
       }
     } catch {
@@ -263,13 +457,12 @@ export default function App() {
     }
   };
 
-  // Database Reset / Seed Controls
   const handleResetDatabase = async () => {
-    if (!window.confirm("Are you sure you want to reset all database tables to empty? This provides a 100% clean blank slate for live demonstration.")) return;
+    if (!window.confirm('Reset all database tables to blank? You can restore samples or upload custom specs anytime.')) return;
     try {
       const res = await fetch('/api/database/reset', { method: 'POST' });
       if (res.ok) {
-        notify('Database reset to clean blank state!');
+        notify('Database reset to blank state');
         setApis([]);
         setSelectedApiId('');
         setVersions([]);
@@ -287,39 +480,60 @@ export default function App() {
 
   const handleSeedDatabase = async () => {
     try {
-      notify('Loading 3 sample services...', 'info');
       const res = await fetch('/api/database/seed', { method: 'POST' });
       if (res.ok) {
-        notify('Loaded 3 sample services successfully!');
+        notify('Loaded 3 sample services successfully');
         await fetchDashboardData();
+        const apisList = await fetch('/api/apis').then(r => r.json());
+        if (apisList.length > 0) {
+          setSelectedApiId(apisList[0].id.toString());
+        }
+      } else {
+        const err = await res.json().catch(() => ({}));
+        notify(err.detail || 'Seed failed', 'error');
       }
     } catch {
-      notify('Seed failed', 'error');
+      notify('Seed network error', 'error');
     }
   };
 
-  // 1. Test Upstream (Without Proxy)
+  const _buildRequestOptions = () => {
+    const opts = { method: proxyMethod, headers: {} };
+    if (['POST', 'PUT', 'PATCH'].includes(proxyMethod) && proxyBody.trim()) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = proxyBody.trim();
+    }
+    return opts;
+  };
+
   const handleTestDirectUpstream = async () => {
     if (!selectedApiId) return;
     setDirectLoading(true);
     const startTime = performance.now();
+    const clean = (proxyPath || '').trim();
+    const pathFormatted = clean.startsWith('/') ? clean : `/${clean}`;
+    const targetUrl = currentApi.base_url
+      ? `${currentApi.base_url}${pathFormatted}`
+      : `/mock/${selectedApiId}${pathFormatted}`;
     try {
-      const clean = (proxyPath || '').trim();
-      const pathFormatted = clean.startsWith('/') ? clean : `/${clean}`;
-      const url = `/mock/${selectedApiId}${pathFormatted}`;
-      const res = await fetch(url);
-      const data = await res.json();
+      const res = await fetch(targetUrl, _buildRequestOptions());
+      let data;
+      try {
+        data = await res.json();
+      } catch {
+        data = await res.text();
+      }
       setDirectResponse({
         status: res.status,
         latencyMs: Math.round(performance.now() - startTime),
-        url: url,
+        url: targetUrl,
         body: data,
       });
     } catch (e) {
       setDirectResponse({
-        status: 500,
+        status: 502,
         latencyMs: Math.round(performance.now() - startTime),
-        url: `/mock/${selectedApiId}${proxyPath}`,
+        url: targetUrl,
         body: { error: e.message },
       });
     } finally {
@@ -327,17 +541,21 @@ export default function App() {
     }
   };
 
-  // 2. Test Dynamic Proxy
   const handleTestProxy = async () => {
     if (!selectedApiId) return;
     setProxyLoading(true);
     const startTime = performance.now();
+    const clean = (proxyPath || '').trim();
+    const pathFormatted = clean.startsWith('/') ? clean : `/${clean}`;
+    const url = `/proxy/${selectedApiId}${pathFormatted}`;
     try {
-      const clean = (proxyPath || '').trim();
-      const pathFormatted = clean.startsWith('/') ? clean : `/${clean}`;
-      const url = `/proxy/${selectedApiId}${pathFormatted}`;
-      const res = await fetch(url);
-      const data = await res.json();
+      const res = await fetch(url, _buildRequestOptions());
+      let data;
+      try {
+        data = await res.json();
+      } catch {
+        data = await res.text();
+      }
       setProxyResponse({
         status: res.status,
         latencyMs: Math.round(performance.now() - startTime),
@@ -347,6 +565,7 @@ export default function App() {
           adapterId: res.headers.get('x-apibridge-adapter-id'),
           originalPath: res.headers.get('x-apibridge-original-path'),
           targetPath: res.headers.get('x-apibridge-target-path'),
+          upstreamMode: res.headers.get('x-apibridge-upstream-mode'),
         },
         body: data,
       });
@@ -354,7 +573,7 @@ export default function App() {
       setProxyResponse({
         status: 500,
         latencyMs: Math.round(performance.now() - startTime),
-        url: `/proxy/${selectedApiId}${proxyPath}`,
+        url: url,
         body: { error: e.message },
       });
     } finally {
@@ -362,28 +581,27 @@ export default function App() {
     }
   };
 
-  // Helpers to fill sample JSON into textarea without pre-baking it into DB
   const fillSampleSpec = (type, version) => {
     if (type === 'users') {
       if (version === '1.0.0') {
         setUploadVersionTag('1.0.0');
         setUploadSpecContent(JSON.stringify({
-          "openapi": "3.0.0",
-          "info": { "title": "User Service", "version": "1.0.0" },
-          "paths": {
-            "/users": {
-              "get": {
-                "summary": "Get all users",
-                "responses": {
-                  "200": {
-                    "description": "User object",
-                    "content": {
-                      "application/json": {
-                        "schema": {
-                          "type": "object",
-                          "properties": {
-                            "id": { "type": "integer", "example": 1 },
-                            "name": { "type": "string", "example": "Sugam" }
+          openapi: '3.0.0',
+          info: { title: 'User Service', version: '1.0.0' },
+          paths: {
+            '/users': {
+              get: {
+                summary: 'Get all users',
+                responses: {
+                  '200': {
+                    description: 'User object',
+                    content: {
+                      'application/json': {
+                        schema: {
+                          type: 'object',
+                          properties: {
+                            id: { type: 'integer', example: 1 },
+                            name: { type: 'string', example: 'Sugam' }
                           }
                         }
                       }
@@ -397,22 +615,22 @@ export default function App() {
       } else {
         setUploadVersionTag('2.0.0');
         setUploadSpecContent(JSON.stringify({
-          "openapi": "3.0.0",
-          "info": { "title": "User Service", "version": "2.0.0" },
-          "paths": {
-            "/customers": {
-              "get": {
-                "summary": "Get customers (Renamed from /users)",
-                "responses": {
-                  "200": {
-                    "description": "Customer object",
-                    "content": {
-                      "application/json": {
-                        "schema": {
-                          "type": "object",
-                          "properties": {
-                            "id": { "type": "integer", "example": 1 },
-                            "full_name": { "type": "string", "example": "Sugam" }
+          openapi: '3.0.0',
+          info: { title: 'User Service', version: '2.0.0' },
+          paths: {
+            '/customers': {
+              get: {
+                summary: 'Get customers (Renamed from /users)',
+                responses: {
+                  '200': {
+                    description: 'Customer object',
+                    content: {
+                      'application/json': {
+                        schema: {
+                          type: 'object',
+                          properties: {
+                            id: { type: 'integer', example: 1 },
+                            full_name: { type: 'string', example: 'Sugam' }
                           }
                         }
                       }
@@ -428,23 +646,23 @@ export default function App() {
       if (version === '1.0.0') {
         setUploadVersionTag('1.0.0');
         setUploadSpecContent(JSON.stringify({
-          "openapi": "3.0.0",
-          "info": { "title": "Products Catalog Service", "version": "1.0.0" },
-          "paths": {
-            "/products": {
-              "get": {
-                "summary": "Get products",
-                "responses": {
-                  "200": {
-                    "description": "Product object",
-                    "content": {
-                      "application/json": {
-                        "schema": {
-                          "type": "object",
-                          "properties": {
-                            "id": { "type": "integer", "example": 101 },
-                            "title": { "type": "string", "example": "Wireless Mouse" },
-                            "price": { "type": "number", "example": 29.99 }
+          openapi: '3.0.0',
+          info: { title: 'Products Catalog Service', version: '1.0.0' },
+          paths: {
+            '/products': {
+              get: {
+                summary: 'Get products',
+                responses: {
+                  '200': {
+                    description: 'Product object',
+                    content: {
+                      'application/json': {
+                        schema: {
+                          type: 'object',
+                          properties: {
+                            id: { type: 'integer', example: 101 },
+                            title: { type: 'string', example: 'Wireless Mouse' },
+                            price: { type: 'number', example: 29.99 }
                           }
                         }
                       }
@@ -458,23 +676,85 @@ export default function App() {
       } else {
         setUploadVersionTag('2.0.0');
         setUploadSpecContent(JSON.stringify({
-          "openapi": "3.0.0",
-          "info": { "title": "Products Catalog Service", "version": "2.0.0" },
-          "paths": {
-            "/items": {
-              "get": {
-                "summary": "Get items (Renamed from /products)",
-                "responses": {
-                  "200": {
-                    "description": "Item object",
-                    "content": {
-                      "application/json": {
-                        "schema": {
-                          "type": "object",
-                          "properties": {
-                            "id": { "type": "integer", "example": 101 },
-                            "item_name": { "type": "string", "example": "Wireless Mouse" },
-                            "price": { "type": "number", "example": 29.99 }
+          openapi: '3.0.0',
+          info: { title: 'Products Catalog Service', version: '2.0.0' },
+          paths: {
+            '/items': {
+              get: {
+                summary: 'Get items (Renamed from /products)',
+                responses: {
+                  '200': {
+                    description: 'Item object',
+                    content: {
+                      'application/json': {
+                        schema: {
+                          type: 'object',
+                          properties: {
+                            id: { type: 'integer', example: 101 },
+                            item_name: { type: 'string', example: 'Wireless Mouse' },
+                            price: { type: 'number', example: 29.99 }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }, null, 2));
+      }
+    } else if (type === 'hospital') {
+      if (version === '1.0.0') {
+        setUploadVersionTag('1.0.0');
+        setUploadSpecContent(JSON.stringify({
+          openapi: '3.0.0',
+          info: { title: 'Hospital Patient API', version: '1.0.0' },
+          paths: {
+            '/patients': {
+              get: {
+                summary: 'Get patient record',
+                responses: {
+                  '200': {
+                    description: 'Patient details',
+                    content: {
+                      'application/json': {
+                        schema: {
+                          type: 'object',
+                          properties: {
+                            id: { type: 'integer', example: 501 },
+                            patient_name: { type: 'string', example: 'Rohan' },
+                            ward: { type: 'string', example: 'ICU-2' }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }, null, 2));
+      } else {
+        setUploadVersionTag('2.0.0');
+        setUploadSpecContent(JSON.stringify({
+          openapi: '3.0.0',
+          info: { title: 'Hospital Patient API', version: '2.0.0' },
+          paths: {
+            '/members': {
+              get: {
+                summary: 'Get admitted member record',
+                responses: {
+                  '200': {
+                    description: 'Member details',
+                    content: {
+                      'application/json': {
+                        schema: {
+                          type: 'object',
+                          properties: {
+                            id: { type: 'integer', example: 501 },
+                            member_name: { type: 'string', example: 'Rohan' },
+                            ward: { type: 'string', example: 'ICU-2' }
                           }
                         }
                       }
@@ -487,12 +767,14 @@ export default function App() {
         }, null, 2));
       }
     }
+    setUploadFile(null);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    setUploadFeedback(null);
     notify(`Filled ${type} v${version} into form`);
   };
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-800 flex flex-col font-sans antialiased">
-      {/* Toast Notification */}
       {notification && (
         <div className={`fixed top-4 right-4 z-50 px-4 py-2.5 rounded-lg shadow-md text-xs font-semibold tracking-wide transition-all ${
           notification.type === 'error' ? 'bg-rose-600 text-white' : 'bg-slate-900 text-white'
@@ -501,7 +783,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Raw Spec Viewer Modal */}
       {specViewerContent && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden">
@@ -523,7 +804,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Modern Clean Navbar */}
+      {/* Navbar */}
       <header className="bg-white border-b border-slate-200">
         <div className="max-w-7xl mx-auto px-6 py-3 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
@@ -534,19 +815,18 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <span className="font-bold text-base text-slate-900 tracking-tight">APIBridge</span>
                 <span className="text-[11px] font-medium bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded border border-slate-200">
-                  v1.2
+                  v2.0
                 </span>
                 <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
                   Dynamic Proxy Online
                 </span>
               </div>
-              <p className="text-[11px] text-slate-500">Breaking-Change Detection & In-Memory Adapter Generator</p>
+              <p className="text-[11px] text-slate-500">Breaking-Change Detection & Sandboxed Adapter Gateway</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
-            {/* Active Service Selector */}
+          <div className="flex flex-wrap items-center gap-2.5">
             <div className="flex items-center gap-2 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 shadow-sm text-xs">
               <span className="text-slate-500 font-medium">Active Service:</span>
               <select
@@ -555,22 +835,20 @@ export default function App() {
                 className="bg-transparent font-semibold text-slate-800 focus:outline-none cursor-pointer"
               >
                 {apis.length === 0 ? (
-                  <option value="">No Services (Click Contract Registry to add)</option>
+                  <option value="">No Services (Register in Tab 2)</option>
                 ) : (
                   apis.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.name} (ID: {a.id})
+                      {a.name} (ID: {a.id}){a.base_url ? ' • External' : ''}
                     </option>
                   ))
                 )}
               </select>
             </div>
 
-            {/* Database Reset Button (Clean slate proof) */}
             <button
               onClick={handleResetDatabase}
               className="text-[11px] font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 px-2.5 py-1.5 rounded-lg transition"
-              title="Wipes all tables to prove live zero-hardcoded operation"
             >
               Reset to Blank
             </button>
@@ -583,10 +861,19 @@ export default function App() {
                 Load Sample Services
               </button>
             )}
+
+            <a
+              href="/docs"
+              target="_blank"
+              rel="noreferrer"
+              className="text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 px-2.5 py-1.5 rounded-lg transition"
+            >
+              Swagger API ↗
+            </a>
           </div>
         </div>
 
-        {/* 6 Tabs */}
+        {/* 6 Navigation Tabs */}
         <div className="max-w-7xl mx-auto px-6 border-t border-slate-100 flex space-x-1 overflow-x-auto">
           {[
             { id: 'dashboard', label: '1. Overview' },
@@ -611,7 +898,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Container */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-6 space-y-6">
 
         {/* TAB 1: OVERVIEW */}
@@ -621,7 +907,7 @@ export default function App() {
               <div>
                 <h2 className="text-lg font-bold text-slate-900">API Contract & Compatibility Gateway</h2>
                 <p className="text-xs text-slate-500 mt-1 max-w-2xl leading-relaxed">
-                  Continuously watches OpenAPI contracts, identifies breaking changes between versions, synthesizes bidirectional translation adapters, and transparently routes legacy client requests with zero consumer downtime.
+                  Monitors OpenAPI 3.0 contracts ($ref schemas, requestBody, response schemas), detects breaking changes, synthesizes AST-sandboxed bidirectional adapters, and proxies live traffic to built-in mocks or external microservices.
                 </p>
               </div>
               <button
@@ -632,7 +918,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* Metrics */}
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
               <div className="bg-white border border-slate-200 p-4 rounded-xl shadow-sm">
                 <span className="text-xs font-medium text-slate-500">Registered APIs</span>
@@ -647,23 +932,34 @@ export default function App() {
               <div className="bg-white border border-slate-200 p-4 rounded-xl shadow-sm">
                 <span className="text-xs font-medium text-slate-500">Active Adapters</span>
                 <div className="text-2xl font-bold text-emerald-600 mt-1">{stats.total_adapters}</div>
-                <span className="text-[11px] text-slate-400">Deployed in proxy runtime</span>
+                <span className="text-[11px] text-slate-400">AST-sandboxed runtime</span>
               </div>
               <div className="bg-white border border-slate-200 p-4 rounded-xl shadow-sm">
                 <span className="text-xs font-medium text-slate-500">Test Pass Rate</span>
                 <div className="text-2xl font-bold text-indigo-600 mt-1">{testSummary.pass_rate}%</div>
-                <span className="text-[11px] text-slate-400">{testSummary.total_runs} validations passed</span>
+                <span className="text-[11px] text-slate-400">{testSummary.total_runs} validations logged</span>
               </div>
             </div>
 
-            {/* Dynamic Status Grid for Active Service */}
-            <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-3">
-              <div className="flex justify-between items-center border-b border-slate-100 pb-2">
-                <h3 className="font-bold text-xs text-slate-900 uppercase tracking-wider">
-                  Active Service Pipeline: <span className="text-indigo-600 font-semibold">{currentApi.name}</span>
-                </h3>
-                <span className="text-[11px] text-slate-500 font-mono">Service ID: #{selectedApiId || 'None'}</span>
+            {/* Active Service Pipeline + Upstream Config */}
+            <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
+              <div className="flex flex-wrap justify-between items-center border-b border-slate-100 pb-3 gap-2">
+                <div>
+                  <h3 className="font-bold text-xs text-slate-900 uppercase tracking-wider">
+                    Active Service Pipeline: <span className="text-indigo-600 font-semibold">{currentApi.name}</span>
+                  </h3>
+                  <span className="text-[11px] text-slate-500 font-mono">Service ID: #{selectedApiId || 'None'}</span>
+                </div>
+                {selectedApiId && (
+                  <button
+                    onClick={handleDeleteCurrentApi}
+                    className="text-[11px] text-rose-600 hover:text-rose-800 border border-rose-200 bg-rose-50 px-2.5 py-1 rounded font-semibold"
+                  >
+                    Delete Service
+                  </button>
+                )}
               </div>
+
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
                   <span className="text-slate-500 font-medium block">Ingested Versions</span>
@@ -680,11 +976,31 @@ export default function App() {
                   </span>
                 </div>
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-                  <span className="text-slate-500 font-medium block">Proxy Gateway</span>
-                  <div className="font-mono font-bold text-indigo-700 text-xs mt-0.5">/proxy/{selectedApiId || '...'}{proxyPath}</div>
-                  <span className="text-[11px] text-emerald-600 font-medium">● Ready for requests</span>
+                  <span className="text-slate-500 font-medium block">Upstream Target</span>
+                  <div className="font-mono font-bold text-indigo-700 text-xs mt-0.5 truncate">
+                    {currentApi.base_url || `Built-in Dynamic Mock (/mock/${selectedApiId || '...'})`}
+                  </div>
+                  <span className="text-[11px] text-emerald-600 font-medium">
+                    {currentApi.base_url ? '● External HTTP Forwarding' : '● Contract Mock Active'}
+                  </span>
                 </div>
               </div>
+
+              {selectedApiId && (
+                <form onSubmit={handleUpdateUpstreamUrl} className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-2 text-xs">
+                  <label className="font-semibold text-slate-700">Upstream Base URL:</label>
+                  <input
+                    type="text"
+                    value={editBaseUrl}
+                    onChange={(e) => setEditBaseUrl(e.target.value)}
+                    placeholder="Leave blank for Mock Engine, or enter http://localhost:9000"
+                    className="flex-1 min-w-[240px] bg-white border border-slate-300 rounded-lg px-3 py-1.5 font-mono text-xs focus:outline-none focus:border-indigo-500"
+                  />
+                  <button type="submit" className="bg-slate-800 hover:bg-black text-white font-semibold px-3.5 py-1.5 rounded-lg transition">
+                    Save Target URL
+                  </button>
+                </form>
+              )}
             </div>
           </div>
         )}
@@ -693,11 +1009,10 @@ export default function App() {
         {activeTab === 'specs' && (
           <div className="space-y-6">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {/* Register API Form */}
               <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
                 <div>
                   <h3 className="font-bold text-sm text-slate-900">Register API Service</h3>
-                  <p className="text-xs text-slate-500 mt-0.5">Register any custom microservice to monitor version contracts.</p>
+                  <p className="text-xs text-slate-500 mt-0.5">Register a microservice and optionally point to a real upstream server.</p>
                 </div>
 
                 <form onSubmit={handleRegisterApi} className="space-y-3">
@@ -721,6 +1036,16 @@ export default function App() {
                       className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-500"
                     />
                   </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Upstream Base URL (Optional)</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. https://api.example.com (blank = built-in mock)"
+                      value={newApiBaseUrl}
+                      onChange={(e) => setNewApiBaseUrl(e.target.value)}
+                      className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
                   <button
                     type="submit"
                     className="bg-slate-900 hover:bg-black text-white text-xs font-semibold px-4 py-2 rounded-lg transition"
@@ -730,82 +1055,105 @@ export default function App() {
                 </form>
               </div>
 
-              {/* Upload Spec Form */}
               <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="font-bold text-sm text-slate-900">
                       Upload Contract: <span className="text-indigo-600">{currentApi.name}</span>
                     </h3>
-                    <p className="text-xs text-slate-500 mt-0.5">Type, paste JSON/YAML, or fill a sample to test.</p>
+                    <p className="text-xs text-slate-500 mt-0.5">Upload .json/.yaml file or paste spec below.</p>
                   </div>
-                  <div className="flex items-center gap-1.5 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => fillSampleSpec('users', '1.0.0')}
-                      className="text-indigo-600 hover:underline text-[11px]"
-                    >
-                      Fill Users v1
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <button type="button" onClick={() => fillSampleSpec('users', '1.0.0')} className="text-indigo-600 hover:underline text-[11px]">
+                      Users v1
                     </button>
                     <span className="text-slate-300">|</span>
-                    <button
-                      type="button"
-                      onClick={() => fillSampleSpec('users', '2.0.0')}
-                      className="text-indigo-600 hover:underline text-[11px]"
-                    >
+                    <button type="button" onClick={() => fillSampleSpec('users', '2.0.0')} className="text-indigo-600 hover:underline text-[11px]">
                       v2
                     </button>
                     <span className="text-slate-300">|</span>
-                    <button
-                      type="button"
-                      onClick={() => fillSampleSpec('products', '1.0.0')}
-                      className="text-indigo-600 hover:underline text-[11px]"
-                    >
-                      Fill Products v1
+                    <button type="button" onClick={() => fillSampleSpec('products', '1.0.0')} className="text-indigo-600 hover:underline text-[11px]">
+                      Products v1
                     </button>
                     <span className="text-slate-300">|</span>
-                    <button
-                      type="button"
-                      onClick={() => fillSampleSpec('products', '2.0.0')}
-                      className="text-indigo-600 hover:underline text-[11px]"
-                    >
+                    <button type="button" onClick={() => fillSampleSpec('products', '2.0.0')} className="text-indigo-600 hover:underline text-[11px]">
+                      v2
+                    </button>
+                    <span className="text-slate-300">|</span>
+                    <button type="button" onClick={() => fillSampleSpec('hospital', '1.0.0')} className="text-indigo-600 hover:underline text-[11px]">
+                      Hospital v1
+                    </button>
+                    <span className="text-slate-300">|</span>
+                    <button type="button" onClick={() => fillSampleSpec('hospital', '2.0.0')} className="text-indigo-600 hover:underline text-[11px]">
                       v2
                     </button>
                   </div>
                 </div>
 
+                {uploadFeedback && (
+                  <div className={`p-3 rounded-lg border text-xs font-medium ${
+                    uploadFeedback.type === 'error'
+                      ? 'bg-rose-50 border-rose-300 text-rose-800'
+                      : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                  }`}>
+                    {uploadFeedback.msg}
+                  </div>
+                )}
+
                 <form onSubmit={handleUploadSpec} className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Version Tag</label>
-                    <input
-                      type="text"
-                      placeholder="e.g. 1.0.0 or 2.0.0"
-                      value={uploadVersionTag}
-                      onChange={(e) => setUploadVersionTag(e.target.value)}
-                      className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-500"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Version Tag</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. 1.0.0 or 2.0.0"
+                        value={uploadVersionTag}
+                        onChange={(e) => setUploadVersionTag(e.target.value)}
+                        className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-indigo-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Or Choose .json / .yaml File</label>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".json,.yaml,.yml"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0] || null;
+                          setUploadFile(f);
+                          if (f) setUploadFeedback(null);
+                        }}
+                        className="w-full text-[11px] text-slate-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100"
+                      />
+                    </div>
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">Contract Content (JSON or YAML)</label>
                     <textarea
-                      rows={5}
+                      rows={4}
                       placeholder='{"openapi": "3.0.0", "paths": { ... }}'
                       value={uploadSpecContent}
-                      onChange={(e) => setUploadSpecContent(e.target.value)}
+                      onChange={(e) => {
+                        setUploadSpecContent(e.target.value);
+                        if (uploadFile) {
+                          setUploadFile(null);
+                          if (fileInputRef.current) fileInputRef.current.value = '';
+                        }
+                      }}
                       className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2.5 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-500"
                     ></textarea>
                   </div>
                   <button
                     type="submit"
-                    className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-4 py-2 rounded-lg transition"
+                    disabled={uploading}
+                    className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-semibold px-4 py-2 rounded-lg transition"
                   >
-                    Save & Ingest Contract
+                    {uploading ? 'Uploading Contract...' : 'Save & Ingest Contract'}
                   </button>
                 </form>
               </div>
             </div>
 
-            {/* Ingested Versions Table */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-3">
               <h3 className="font-bold text-sm text-slate-900">
                 Ingested Versions for: <span className="text-indigo-600">{currentApi.name}</span>
@@ -835,7 +1183,7 @@ export default function App() {
                           <td className="py-2.5 px-3 text-slate-500">{v.created_at}</td>
                           <td className="py-2.5 px-3 text-right">
                             <button
-                              onClick={() => setSpecViewerContent({ tag: v.version_tag, spec: v.raw_spec })}
+                              onClick={() => handleInspectSpec(v.id, v.version_tag)}
                               className="text-indigo-600 hover:text-indigo-800 font-semibold bg-indigo-50 border border-indigo-200 px-2.5 py-1 rounded text-[11px] transition"
                             >
                               Inspect Raw Spec
@@ -860,7 +1208,7 @@ export default function App() {
                   AST Diff & Classification Engine (<span className="text-indigo-600">{currentApi.name}</span>)
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Select two version snapshots to compare. The Python diff engine deterministically categorizes changes into BREAKING, NON_BREAKING, and COSMETIC.
+                  Resolves $ref pointers and analyzes paths, methods, parameters, request bodies, and response schemas.
                 </p>
               </div>
 
@@ -897,15 +1245,19 @@ export default function App() {
 
                 <button
                   onClick={handleRunDiff}
-                  disabled={loading}
-                  className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-5 py-2.5 rounded-lg transition"
+                  disabled={loading || versions.length < 2}
+                  className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold px-5 py-2.5 rounded-lg transition"
                 >
                   {loading ? 'Analyzing Contracts...' : 'Compare Contracts'}
                 </button>
               </div>
+              {versions.length < 2 && (
+                <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  Currently {versions.length} version(s) uploaded for {currentApi.name}. Upload both Version 1.0.0 and Version 2.0.0 in Tab 2 to compare.
+                </p>
+              )}
             </div>
 
-            {/* Diff Results */}
             {diffResult && (
               <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
                 <div className="flex flex-wrap items-center justify-between pb-3 border-b border-slate-200 gap-2">
@@ -930,7 +1282,8 @@ export default function App() {
                     const isBreaking = item.severity === 'BREAKING';
                     const isCosmetic = item.severity === 'COSMETIC';
                     const det = item.details || {};
-                    const targetEp = det.new_endpoint || (selectedApiId === '2' ? '/items' : selectedApiId === '3' ? '/wallets' : '/customers');
+                    const renameEndpointDiff = diffResult.changes.find(c => c.change_type === 'ENDPOINT_RENAMED');
+                    const targetEp = det.new_endpoint || renameEndpointDiff?.details?.new_endpoint || item.endpoint;
 
                     return (
                       <div
@@ -964,14 +1317,14 @@ export default function App() {
                           <p className="text-slate-700 mt-2 leading-relaxed">{item.description}</p>
                           {det.old_field && det.new_field && (
                             <span className="inline-block mt-1 font-mono text-[11px] text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
-                              Rename detected: <code>{det.old_field}</code> → <code>{det.new_field}</code>
+                              {det.location === 'request' ? 'Request' : 'Response'} rename: <code>{det.old_field}</code> → <code>{det.new_field}</code>
                             </span>
                           )}
                         </div>
 
                         {isBreaking && (
                           <button
-                            onClick={() => handleGenerateAdapterDynamic(item.endpoint, targetEp, item.method === 'ANY' ? 'GET' : item.method)}
+                            onClick={() => handleGenerateAdapterDynamic(item.endpoint, targetEp, item.method === 'ANY' || item.method === 'ALL' ? 'GET' : item.method)}
                             className="bg-slate-900 hover:bg-black text-white text-xs px-3.5 py-1.5 rounded-lg font-medium transition"
                           >
                             Synthesize Adapter →
@@ -990,8 +1343,7 @@ export default function App() {
         {activeTab === 'adapters' && (
           <div className="space-y-6">
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              {/* Adapters List */}
-              <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
+              <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-4">
                 <div className="flex justify-between items-center">
                   <h3 className="font-bold text-sm text-slate-800">Generated Adapters</h3>
                   <span className="text-[11px] text-slate-500">Service #{selectedApiId}</span>
@@ -999,8 +1351,8 @@ export default function App() {
 
                 <div className="space-y-2">
                   {adapters.filter(a => a.api_id.toString() === selectedApiId?.toString()).length === 0 ? (
-                    <p className="text-xs text-slate-400 py-6 text-center">
-                      No adapters generated for this service yet. Run diff in Tab 3 to synthesize one.
+                    <p className="text-xs text-slate-400 py-4 text-center">
+                      No adapters yet. Run diff in Tab 3 or synthesize a custom adapter below.
                     </p>
                   ) : (
                     adapters.filter(a => a.api_id.toString() === selectedApiId?.toString()).map((a) => (
@@ -1014,7 +1366,7 @@ export default function App() {
                         }`}
                       >
                         <div className="flex justify-between items-center mb-1">
-                          <span className="font-bold">Adapter #{a.id}</span>
+                          <span className="font-bold">Adapter #{a.id} ({a.method})</span>
                           <span
                             className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
                               a.status === 'APPROVED'
@@ -1034,9 +1386,73 @@ export default function App() {
                     ))
                   )}
                 </div>
+
+                {/* Custom Adapter Synthesizer */}
+                <div className="pt-4 border-t border-slate-200 space-y-2.5">
+                  <span className="font-bold text-xs text-slate-800 block">Custom Adapter Synthesizer</span>
+                  <div className="space-y-2 text-xs">
+                    <div className="flex gap-2">
+                      <select
+                        value={customMethod}
+                        onChange={(e) => setCustomMethod(e.target.value)}
+                        className="border border-slate-300 rounded px-2 py-1.5 font-bold text-[11px]"
+                      >
+                        <option value="GET">GET</option>
+                        <option value="POST">POST</option>
+                        <option value="PUT">PUT</option>
+                        <option value="DELETE">DELETE</option>
+                      </select>
+                      <input
+                        type="text"
+                        placeholder="Old path (/v1/orders)"
+                        value={customOldEp}
+                        onChange={(e) => setCustomOldEp(e.target.value)}
+                        className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono text-[11px]"
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="New path (/v2/orders)"
+                      value={customNewEp}
+                      onChange={(e) => setCustomNewEp(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono text-[11px]"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Response field map (new_key:old_key, ...)"
+                      value={customMappingsStr}
+                      onChange={(e) => setCustomMappingsStr(e.target.value)}
+                      className="w-full border border-slate-300 rounded px-2.5 py-1.5 font-mono text-[11px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!customOldEp.trim() || !customNewEp.trim()) {
+                          notify('Enter old and new paths', 'error');
+                          return;
+                        }
+                        let mappings = null;
+                        if (customMappingsStr.includes(':')) {
+                          mappings = {};
+                          customMappingsStr.split(',').forEach(pair => {
+                            const [k, v] = pair.split(':').map(s => s.trim());
+                            if (k && v) mappings[k] = v;
+                          });
+                        }
+                        handleGenerateAdapterDynamic(customOldEp.trim(), customNewEp.trim(), customMethod, mappings);
+                        setCustomOldEp('');
+                        setCustomNewEp('');
+                        setCustomMappingsStr('');
+                      }}
+                      className="w-full bg-slate-900 hover:bg-black text-white font-semibold py-1.5 rounded transition text-xs"
+                    >
+                      Synthesize Custom Adapter
+                    </button>
+                  </div>
+                </div>
               </div>
 
-              {/* Code Viewer & Approval */}
+              {/* Editable Code Viewer & HITL Approval */}
               <div className="md:col-span-2 bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
                 {selectedAdapter ? (
                   <div>
@@ -1050,34 +1466,53 @@ export default function App() {
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-2">
-                        {selectedAdapter.status === 'DRAFT' && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          onClick={handleSaveAdapterCode}
+                          className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg transition"
+                        >
+                          Save Code (AST Check)
+                        </button>
+
+                        {selectedAdapter.status !== 'APPROVED' && (
                           <button
                             onClick={() => handleApproveAdapter(selectedAdapter.id)}
                             className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg transition"
                           >
-                            Approve for Proxy Runtime
+                            Approve for Proxy
                           </button>
                         )}
                         {selectedAdapter.status === 'APPROVED' && (
-                          <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs px-2.5 py-1 rounded-md font-bold">
-                            ✓ Approved & Active in Proxy
-                          </span>
+                          <button
+                            onClick={() => handleRejectAdapter(selectedAdapter.id)}
+                            className="bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg transition"
+                          >
+                            Reject / Deactivate
+                          </button>
                         )}
                       </div>
                     </div>
 
-                    <div className="bg-slate-900 text-slate-100 p-4 rounded-lg font-mono text-xs overflow-x-auto max-h-[380px] shadow-inner">
-                      <pre>{selectedAdapter.adapter_code}</pre>
-                    </div>
+                    <textarea
+                      rows={15}
+                      value={editedAdapterCode}
+                      onChange={(e) => setEditedAdapterCode(e.target.value)}
+                      spellCheck={false}
+                      className="w-full bg-slate-900 text-emerald-100 p-4 rounded-lg font-mono text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-inner"
+                    />
 
-                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 mt-3">
-                      <strong>Execution Logic:</strong> {selectedAdapter.explanation}
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 mt-3 flex flex-wrap justify-between gap-2">
+                      <span>
+                        <strong>Execution Logic:</strong> {selectedAdapter.explanation}
+                      </span>
+                      <span className="font-semibold text-slate-600">
+                        Status: {selectedAdapter.status}
+                      </span>
                     </div>
                   </div>
                 ) : (
                   <p className="text-xs text-slate-400 py-12 text-center">
-                    Select an adapter from the list to inspect transformation code.
+                    Select an adapter from the list to edit or approve transformation code.
                   </p>
                 )}
               </div>
@@ -1089,16 +1524,20 @@ export default function App() {
         {activeTab === 'proxy' && (
           <div className="space-y-6 max-w-5xl mx-auto">
             <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-5">
-              <div>
-                <h3 className="font-bold text-base text-slate-900">
-                  Dynamic Reverse Proxy Gateway (Live Execution)
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Accepts legacy requests. Rewrites endpoints and translates response payloads in memory with zero consumer downtime.
-                </p>
+              <div className="flex flex-wrap justify-between items-start gap-2">
+                <div>
+                  <h3 className="font-bold text-base text-slate-900">
+                    Dynamic Reverse Proxy Gateway (Live Execution)
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Forwards legacy calls through your AST-validated adapter to either the contract mock engine or your external microservice URL.
+                  </p>
+                </div>
+                <span className="text-[11px] font-mono bg-slate-100 border border-slate-200 px-2.5 py-1 rounded text-slate-700">
+                  Mode: {currentApi.base_url ? `External (${currentApi.base_url})` : 'Built-in Contract Mock'}
+                </span>
               </div>
 
-              {/* Active Adapter State Banner */}
               {activeApprovedAdapter ? (
                 <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900 flex items-center justify-between">
                   <span>
@@ -1109,7 +1548,7 @@ export default function App() {
               ) : (
                 <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-center justify-between">
                   <span>
-                    ⚠️ No Approved Adapter Active for this service. Legacy requests fall through directly to the upstream endpoint.
+                    ⚠️ No Approved Adapter Active for this service. Legacy requests fall through directly to upstream.
                   </span>
                   {anyAdapterForSelected && (
                     <button
@@ -1122,33 +1561,45 @@ export default function App() {
                 </div>
               )}
 
-              {/* Request URL Input Bar */}
-              <div className="p-2.5 bg-slate-100 border border-slate-300 rounded-lg flex flex-wrap items-center gap-2">
-                <select
-                  value={proxyMethod}
-                  onChange={(e) => setProxyMethod(e.target.value)}
-                  className="bg-slate-800 text-white text-xs font-bold px-2 py-1.5 rounded focus:outline-none cursor-pointer"
-                >
-                  <option value="GET">GET</option>
-                  <option value="POST">POST</option>
-                  <option value="PUT">PUT</option>
-                  <option value="DELETE">DELETE</option>
-                </select>
+              <div className="space-y-3">
+                <div className="p-2.5 bg-slate-100 border border-slate-300 rounded-lg flex flex-wrap items-center gap-2">
+                  <select
+                    value={proxyMethod}
+                    onChange={(e) => setProxyMethod(e.target.value)}
+                    className="bg-slate-800 text-white text-xs font-bold px-2 py-1.5 rounded focus:outline-none cursor-pointer"
+                  >
+                    <option value="GET">GET</option>
+                    <option value="POST">POST</option>
+                    <option value="PUT">PUT</option>
+                    <option value="PATCH">PATCH</option>
+                    <option value="DELETE">DELETE</option>
+                  </select>
 
-                <span className="text-xs font-mono text-slate-500 select-none">
-                  Target Endpoint:
-                </span>
+                  <span className="text-xs font-mono text-slate-500 select-none">Target Path:</span>
 
-                <input
-                  type="text"
-                  value={proxyPath}
-                  onChange={(e) => setProxyPath(e.target.value)}
-                  className="bg-white border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-500 flex-1 min-w-[140px]"
-                  placeholder="/users, /products, etc."
-                />
+                  <input
+                    type="text"
+                    value={proxyPath}
+                    onChange={(e) => setProxyPath(e.target.value)}
+                    className="bg-white border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-500 flex-1 min-w-[140px]"
+                    placeholder="/users, /products, /accounts, etc."
+                  />
+                </div>
+
+                {['POST', 'PUT', 'PATCH'].includes(proxyMethod) && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">JSON Request Body Payload</label>
+                    <textarea
+                      rows={3}
+                      value={proxyBody}
+                      onChange={(e) => setProxyBody(e.target.value)}
+                      placeholder='{"name": "Puru", "email": "puru@example.com"}'
+                      className="w-full bg-slate-50 border border-slate-300 rounded-lg p-2.5 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                )}
               </div>
 
-              {/* DUAL ACTION BUTTONS (Proof for Teacher) */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
                 <button
                   onClick={handleTestDirectUpstream}
@@ -1156,7 +1607,7 @@ export default function App() {
                   className="bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold py-3 px-4 rounded-lg shadow-sm transition flex items-center justify-center gap-2"
                 >
                   <span className="w-2 h-2 rounded-full bg-rose-300 animate-ping"></span>
-                  {directLoading ? 'Testing Direct Upstream...' : '1. Test Without Proxy (Upstream Failure)'}
+                  {directLoading ? 'Testing Direct Upstream...' : '1. Test Without Proxy (Upstream Direct)'}
                 </button>
 
                 <button
@@ -1165,14 +1616,12 @@ export default function App() {
                   className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-3 px-4 rounded-lg shadow-sm transition flex items-center justify-center gap-2"
                 >
                   <span className="w-2 h-2 rounded-full bg-white animate-pulse"></span>
-                  {proxyLoading ? 'Executing Dynamic Proxy...' : '2. Test With APIBridge Proxy (Fixed)'}
+                  {proxyLoading ? 'Executing Dynamic Proxy...' : '2. Test With APIBridge Proxy (Healed)'}
                 </button>
               </div>
 
-              {/* Dual Response Inspector */}
               {(directResponse || proxyResponse) && (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-3">
-                  {/* Left: Without Proxy */}
                   <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/70 space-y-3">
                     <div className="flex justify-between items-center pb-2 border-b border-slate-200">
                       <div>
@@ -1181,11 +1630,9 @@ export default function App() {
                       </div>
                       {directResponse && (
                         <div className="text-right">
-                          <span
-                            className={`text-xs font-bold px-2 py-0.5 rounded text-white ${
-                              directResponse.status === 200 ? 'bg-emerald-600' : 'bg-rose-600'
-                            }`}
-                          >
+                          <span className={`text-xs font-bold px-2 py-0.5 rounded text-white ${
+                            directResponse.status < 400 ? 'bg-emerald-600' : 'bg-rose-600'
+                          }`}>
                             HTTP {directResponse.status}
                           </span>
                           <span className="text-[10px] text-slate-400 block mt-0.5">{directResponse.latencyMs}ms</span>
@@ -1196,22 +1643,19 @@ export default function App() {
                     {directResponse ? (
                       <div className="space-y-2">
                         <div className="bg-slate-900 text-slate-100 p-3 rounded-lg font-mono text-xs max-h-[220px] overflow-auto shadow-inner">
-                          <pre>{JSON.stringify(directResponse.body, null, 2)}</pre>
+                          <pre>{typeof directResponse.body === 'string' ? directResponse.body : JSON.stringify(directResponse.body, null, 2)}</pre>
                         </div>
                         {directResponse.status === 404 && (
                           <div className="p-2.5 bg-rose-100/70 border border-rose-300 rounded text-[11px] text-rose-900 leading-relaxed">
-                            💥 <strong>Consumer Outage:</strong> Legacy client calling <code>{proxyPath}</code> failed with 404 because this route was removed in modern contract.
+                            💥 <strong>Consumer Outage:</strong> Legacy client calling <code>{proxyPath}</code> failed with 404 because this route was removed or renamed.
                           </div>
                         )}
                       </div>
                     ) : (
-                      <p className="text-xs text-slate-400 py-10 text-center">
-                        Click '1. Test Without Proxy' to simulate legacy client failure.
-                      </p>
+                      <p className="text-xs text-slate-400 py-10 text-center">Click '1. Test Without Proxy' to simulate upstream behavior.</p>
                     )}
                   </div>
 
-                  {/* Right: With Proxy */}
                   <div className="border border-emerald-200 rounded-xl p-4 bg-emerald-50/20 space-y-3">
                     <div className="flex justify-between items-center pb-2 border-b border-emerald-100">
                       <div>
@@ -1220,11 +1664,9 @@ export default function App() {
                       </div>
                       {proxyResponse && (
                         <div className="text-right">
-                          <span
-                            className={`text-xs font-bold px-2 py-0.5 rounded text-white ${
-                              proxyResponse.status === 200 ? 'bg-emerald-600' : 'bg-rose-600'
-                            }`}
-                          >
+                          <span className={`text-xs font-bold px-2 py-0.5 rounded text-white ${
+                            proxyResponse.status < 400 ? 'bg-emerald-600' : 'bg-rose-600'
+                          }`}>
                             HTTP {proxyResponse.status}
                           </span>
                           <span className="text-[10px] text-slate-400 block mt-0.5">{proxyResponse.latencyMs}ms</span>
@@ -1235,18 +1677,16 @@ export default function App() {
                     {proxyResponse ? (
                       <div className="space-y-2">
                         <div className="bg-slate-900 text-slate-100 p-3 rounded-lg font-mono text-xs max-h-[220px] overflow-auto shadow-inner">
-                          <pre>{JSON.stringify(proxyResponse.body, null, 2)}</pre>
+                          <pre>{typeof proxyResponse.body === 'string' ? proxyResponse.body : JSON.stringify(proxyResponse.body, null, 2)}</pre>
                         </div>
                         {proxyResponse.headers?.proxied === 'true' && (
                           <div className="p-2.5 bg-emerald-100 border border-emerald-300 rounded text-[11px] text-emerald-900 leading-relaxed">
-                            ✓ <strong>Zero-Downtime Restored:</strong> Proxy intercepted <code>{proxyResponse.headers.originalPath}</code>, routed to <code>{proxyResponse.headers.targetPath}</code> in memory, and restored expected fields!
+                            ✓ <strong>Zero-Downtime Restored ({proxyResponse.headers.upstreamMode}):</strong> Proxy intercepted <code>{proxyResponse.headers.originalPath}</code>, routed to <code>{proxyResponse.headers.targetPath}</code> in memory, and reconstructed expected fields.
                           </div>
                         )}
                       </div>
                     ) : (
-                      <p className="text-xs text-slate-400 py-10 text-center">
-                        Click '2. Test With APIBridge Proxy' to verify autonomous recovery.
-                      </p>
+                      <p className="text-xs text-slate-400 py-10 text-center">Click '2. Test With APIBridge Proxy' to verify autonomous recovery.</p>
                     )}
                   </div>
                 </div>
@@ -1261,9 +1701,11 @@ export default function App() {
             <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h3 className="font-bold text-sm text-slate-900">Automated Regression Testing</h3>
+                  <h3 className="font-bold text-sm text-slate-900">
+                    Automated Regression Testing — <span className="text-indigo-600">{currentApi.name}</span>
+                  </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Validates contract diffing accuracy, Python code compilation, AST integrity, and proxy payload reconstruction.
+                    Validates contract diffing, severity classification, AST security sandbox compilation, routing rewrite, and payload reconstruction on the active service.
                   </p>
                 </div>
                 <button
@@ -1271,13 +1713,13 @@ export default function App() {
                   disabled={loading}
                   className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-4 py-2 rounded-lg transition"
                 >
-                  {loading ? 'Running Tests...' : 'Run Test Suite Now'}
+                  {loading ? 'Running Tests...' : 'Run Suite on Active Service'}
                 </button>
               </div>
 
               <div className="divide-y divide-slate-100">
                 {testRuns.length === 0 ? (
-                  <p className="text-xs text-slate-400 py-6 text-center">No test runs recorded. Click 'Run Test Suite Now' to execute.</p>
+                  <p className="text-xs text-slate-400 py-6 text-center">No test runs recorded. Click 'Run Suite on Active Service' to execute.</p>
                 ) : (
                   testRuns.map((t) => (
                     <div key={t.id} className="py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1286,7 +1728,11 @@ export default function App() {
                         <p className="text-slate-500 text-[11px] mt-0.5">{t.details}</p>
                       </div>
                       <div className="text-right">
-                        <span className="bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded font-bold text-[10px]">
+                        <span className={`px-2 py-0.5 rounded font-bold text-[10px] border ${
+                          t.status === 'PASSED'
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-rose-50 text-rose-700 border-rose-200'
+                        }`}>
                           {t.status}
                         </span>
                         <span className="text-[10px] text-slate-400 block mt-0.5 font-mono">{t.executed_at}</span>
@@ -1300,9 +1746,8 @@ export default function App() {
         )}
       </main>
 
-      {/* Modern Developer Tool Footer */}
       <footer className="bg-white border-t border-slate-200 py-3.5 text-center text-xs text-slate-500">
-        APIBridge AI • Autonomous Breaking-Change Detection & Dynamic Adapter Proxy System
+        APIBridge AI • Autonomous Breaking-Change Detection & Sandboxed Adapter Proxy
       </footer>
     </div>
   );

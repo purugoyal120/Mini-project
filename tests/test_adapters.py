@@ -103,3 +103,19 @@ def test_adapter_code_manual_edit():
     update_res = client.put(f"/api/adapters/{adapter_id}", json={"adapter_code": custom_code})
     assert update_res.status_code == 200
     assert update_res.json()["adapter_code"] == custom_code
+
+
+def test_adapter_ast_security_sandbox():
+    """Verifies AST security validation rejects unsafe imports, calls, and dunder escapes."""
+    adapters_res = client.get("/api/adapters")
+    adapter_id = adapters_res.json()[0]["id"]
+
+    unsafe_payloads = [
+        "import os\ndef transform_request(p, m): return p, m",
+        "def transform_request(p, m): eval('1+1'); return p, m",
+        "def transform_request(p, m): return ().__class__.__bases__, m",
+    ]
+    for bad_code in unsafe_payloads:
+        res = client.put(f"/api/adapters/{adapter_id}", json={"adapter_code": bad_code})
+        assert res.status_code == 400
+        assert "validation failed" in res.json()["detail"].lower()

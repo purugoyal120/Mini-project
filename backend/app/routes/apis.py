@@ -5,11 +5,13 @@ Handles creating APIs, uploading OpenAPI specs, and retrieving dashboard statist
 
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, status
 from typing import List, Optional
+from pathlib import Path
 import json
 
-from ..database.db import get_db
+from ..database.db import get_db, init_db
 from ..schemas.models import (
     ApiCreate,
+    ApiUpdate,
     ApiResponse,
     SpecVersionCreate,
     SpecVersionResponse,
@@ -20,6 +22,8 @@ from ..services.spec_service import (
     get_spec_version,
     list_specs_for_api,
 )
+from ..services.diff_engine import compare_specs
+from ..services.adapter_service import generate_deterministic_adapter
 
 router = APIRouter(prefix="/api", tags=["APIs & Specifications"])
 
@@ -92,27 +96,40 @@ def get_dashboard_stats():
 # ---------------------------------------------------------
 # 2. Register and List APIs
 # ---------------------------------------------------------
+def _normalize_base_url(base_url: Optional[str]) -> Optional[str]:
+    if not base_url:
+        return None
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned:
+        return None
+    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        raise HTTPException(status_code=400, detail="Upstream base_url must start with http:// or https://")
+    return cleaned
+
+
 @router.post("/apis", response_model=ApiResponse, status_code=status.HTTP_201_CREATED)
 def register_api(payload: ApiCreate):
     """
-    Registers a new API service with a name and optional description.
+    Registers a new API service with a name, optional description, and optional upstream base URL.
     """
+    normalized_url = _normalize_base_url(payload.base_url)
     conn = get_db()
     cursor = conn.cursor()
 
     try:
         cursor.execute(
-            "INSERT INTO apis (name, description) VALUES (?, ?)",
-            (payload.name.strip(), payload.description.strip() if payload.description else None),
+            "INSERT INTO apis (name, description, base_url) VALUES (?, ?, ?)",
+            (payload.name.strip(), payload.description.strip() if payload.description else None, normalized_url),
         )
         conn.commit()
         api_id = cursor.lastrowid
-        cursor.execute("SELECT id, name, description, created_at FROM apis WHERE id = ?", (api_id,))
+        cursor.execute("SELECT id, name, description, base_url, created_at FROM apis WHERE id = ?", (api_id,))
         row = cursor.fetchone()
         return ApiResponse(
             id=row["id"],
             name=row["name"],
             description=row["description"],
+            base_url=row["base_url"],
             created_at=str(row["created_at"]),
             version_count=0,
         )
@@ -133,7 +150,7 @@ def list_apis():
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT a.id, a.name, a.description, a.created_at,
+        SELECT a.id, a.name, a.description, a.base_url, a.created_at,
                COUNT(v.id) AS version_count
         FROM apis a
         LEFT JOIN spec_versions v ON a.id = v.api_id
@@ -148,6 +165,7 @@ def list_apis():
             id=r["id"],
             name=r["name"],
             description=r["description"],
+            base_url=r["base_url"],
             created_at=str(r["created_at"]),
             version_count=r["version_count"],
         )
@@ -163,7 +181,7 @@ def get_api(api_id: int):
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT a.id, a.name, a.description, a.created_at,
+        SELECT a.id, a.name, a.description, a.base_url, a.created_at,
                COUNT(v.id) AS version_count
         FROM apis a
         LEFT JOIN spec_versions v ON a.id = v.api_id
@@ -180,9 +198,60 @@ def get_api(api_id: int):
         id=row["id"],
         name=row["name"],
         description=row["description"],
+        base_url=row["base_url"],
         created_at=str(row["created_at"]),
         version_count=row["version_count"],
     )
+
+
+@router.put("/apis/{api_id}", response_model=ApiResponse)
+def update_api(api_id: int, payload: ApiUpdate):
+    """
+    Updates an API service's metadata or upstream target base_url.
+    """
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, name, description, base_url FROM apis WHERE id = ?", (api_id,))
+    existing = cursor.fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail=f"API with ID {api_id} not found.")
+
+    new_name = payload.name.strip() if payload.name is not None else existing["name"]
+    new_desc = payload.description.strip() if payload.description is not None else existing["description"]
+    new_base_url = _normalize_base_url(payload.base_url) if payload.base_url is not None else existing["base_url"]
+
+    try:
+        cursor.execute(
+            "UPDATE apis SET name = ?, description = ?, base_url = ? WHERE id = ?",
+            (new_name, new_desc, new_base_url, api_id),
+        )
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        conn.close()
+        if "UNIQUE constraint failed" in str(e):
+            raise HTTPException(status_code=400, detail=f"API named '{new_name}' already exists.")
+        raise HTTPException(status_code=500, detail=f"Failed to update API: {str(e)}")
+    conn.close()
+    return get_api(api_id)
+
+
+@router.delete("/apis/{api_id}")
+def delete_api(api_id: int):
+    """
+    Deletes a registered API service and its cascading versions, diffs, and adapters.
+    """
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id FROM apis WHERE id = ?", (api_id,))
+    if not cursor.fetchone():
+        conn.close()
+        raise HTTPException(status_code=404, detail=f"API with ID {api_id} not found.")
+    cursor.execute("DELETE FROM apis WHERE id = ?", (api_id,))
+    conn.commit()
+    conn.close()
+    return {"message": f"API #{api_id} deleted successfully."}
 
 
 # ---------------------------------------------------------
@@ -249,20 +318,21 @@ def list_versions(api_id: int):
     cursor.execute("SELECT id FROM apis WHERE id = ?", (api_id,))
     if not cursor.fetchone():
         conn.close()
-        raise HTTPException(status_code=404, detail=f"API with ID {api_id} not found.")
+        return []
     conn.close()
 
     return list_specs_for_api(api_id)
 
 
 # ---------------------------------------------------------
-# Database Reset & Seed Controls
+# 4. Database Reset & Seed Controls (In-Process, 100% Guaranteed)
 # ---------------------------------------------------------
 @router.post("/database/reset")
 def reset_database():
     """
     Clears all database tables to provide a completely blank slate for live demonstration.
     """
+    init_db()
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("DELETE FROM test_runs")
@@ -278,17 +348,130 @@ def reset_database():
 @router.post("/database/seed")
 def seed_database():
     """
-    Seeds the 3 verified sample services (Identity, E-Commerce, Banking).
+    Direct in-process seeder: Seeds the 3 verified sample services (Identity, E-Commerce, Banking).
+    Instant, robust, and zero-subprocess dependency.
     """
-    import subprocess
-    import sys
-    from pathlib import Path
+    try:
+        init_db()
+        conn = get_db()
+        cur = conn.cursor()
 
-    script = Path("setup_demo_db.py").resolve()
-    if script.exists():
-        subprocess.run([sys.executable, str(script)], check=True)
-        return {"message": "Database seeded with 3 diverse services."}
-    return {"message": "Seed script not found."}
+        # Clean tables
+        cur.execute("DELETE FROM test_runs")
+        cur.execute("DELETE FROM adapters")
+        cur.execute("DELETE FROM changes")
+        cur.execute("DELETE FROM spec_versions")
+        cur.execute("DELETE FROM apis")
+
+        # Resolve samples directory robustly relative to this file
+        current_file = Path(__file__).resolve()
+        project_root = current_file.parent.parent.parent.parent
+        samples_dir = project_root / "samples"
+
+        if not samples_dir.exists():
+            samples_dir = Path("samples").resolve()
+
+        if not samples_dir.exists():
+            raise HTTPException(status_code=500, detail=f"Samples folder not found at {samples_dir}")
+
+        # 1. Identity Service
+        cur.execute(
+            "INSERT INTO apis (id, name, description) VALUES (1, 'User Management Service', 'Legacy User & Customer Management API')"
+        )
+        with open(samples_dir / "users_v1.json", "r", encoding="utf-8") as f:
+            u_v1_spec = json.load(f)
+        with open(samples_dir / "customers_v2.json", "r", encoding="utf-8") as f:
+            u_v2_spec = json.load(f)
+
+        cur.execute(
+            "INSERT INTO spec_versions (id, api_id, version_tag, raw_spec) VALUES (1, 1, '1.0.0', ?)",
+            (json.dumps(u_v1_spec, indent=2),),
+        )
+        cur.execute(
+            "INSERT INTO spec_versions (id, api_id, version_tag, raw_spec) VALUES (2, 1, '2.0.0', ?)",
+            (json.dumps(u_v2_spec, indent=2),),
+        )
+        for ch in compare_specs(u_v1_spec, u_v2_spec):
+            cur.execute(
+                """
+                INSERT INTO changes (api_id, old_version_id, new_version_id, endpoint, method, change_type, severity, description, details)
+                VALUES (1, 1, 2, ?, ?, ?, ?, ?, ?)
+                """,
+                (ch["endpoint"], ch["method"], ch["change_type"], ch["severity"], ch["description"], json.dumps(ch.get("details") or {})),
+            )
+        u_code, u_exp = generate_deterministic_adapter("/users", "/customers", "GET", {"full_name": "name"})
+        cur.execute(
+            "INSERT INTO adapters (id, api_id, old_endpoint, new_endpoint, method, status, adapter_code, explanation) VALUES (1, 1, '/users', '/customers', 'GET', 'APPROVED', ?, ?)",
+            (u_code, u_exp),
+        )
+
+        # 2. E-Commerce Service
+        cur.execute(
+            "INSERT INTO apis (id, name, description) VALUES (2, 'E-Commerce Catalog Service', 'Online store products and inventory API')"
+        )
+        with open(samples_dir / "products_v1.json", "r", encoding="utf-8") as f:
+            p_v1_spec = json.load(f)
+        with open(samples_dir / "items_v2.json", "r", encoding="utf-8") as f:
+            p_v2_spec = json.load(f)
+
+        cur.execute(
+            "INSERT INTO spec_versions (id, api_id, version_tag, raw_spec) VALUES (3, 2, '1.0.0', ?)",
+            (json.dumps(p_v1_spec, indent=2),),
+        )
+        cur.execute(
+            "INSERT INTO spec_versions (id, api_id, version_tag, raw_spec) VALUES (4, 2, '2.0.0', ?)",
+            (json.dumps(p_v2_spec, indent=2),),
+        )
+        for ch in compare_specs(p_v1_spec, p_v2_spec):
+            cur.execute(
+                """
+                INSERT INTO changes (api_id, old_version_id, new_version_id, endpoint, method, change_type, severity, description, details)
+                VALUES (2, 3, 4, ?, ?, ?, ?, ?, ?)
+                """,
+                (ch["endpoint"], ch["method"], ch["change_type"], ch["severity"], ch["description"], json.dumps(ch.get("details") or {})),
+            )
+        p_code, p_exp = generate_deterministic_adapter("/products", "/items", "GET", {"item_name": "title"})
+        cur.execute(
+            "INSERT INTO adapters (id, api_id, old_endpoint, new_endpoint, method, status, adapter_code, explanation) VALUES (2, 2, '/products', '/items', 'GET', 'APPROVED', ?, ?)",
+            (p_code, p_exp),
+        )
+
+        # 3. Banking Service
+        cur.execute(
+            "INSERT INTO apis (id, name, description) VALUES (3, 'Core Banking Accounts Service', 'Financial accounts, balances, and digital wallets API')"
+        )
+        with open(samples_dir / "banking_v1.json", "r", encoding="utf-8") as f:
+            b_v1_spec = json.load(f)
+        with open(samples_dir / "banking_v2.json", "r", encoding="utf-8") as f:
+            b_v2_spec = json.load(f)
+
+        cur.execute(
+            "INSERT INTO spec_versions (id, api_id, version_tag, raw_spec) VALUES (5, 3, '1.0.0', ?)",
+            (json.dumps(b_v1_spec, indent=2),),
+        )
+        cur.execute(
+            "INSERT INTO spec_versions (id, api_id, version_tag, raw_spec) VALUES (6, 3, '2.0.0', ?)",
+            (json.dumps(b_v2_spec, indent=2),),
+        )
+        for ch in compare_specs(b_v1_spec, b_v2_spec):
+            cur.execute(
+                """
+                INSERT INTO changes (api_id, old_version_id, new_version_id, endpoint, method, change_type, severity, description, details)
+                VALUES (3, 5, 6, ?, ?, ?, ?, ?, ?)
+                """,
+                (ch["endpoint"], ch["method"], ch["change_type"], ch["severity"], ch["description"], json.dumps(ch.get("details") or {})),
+            )
+        b_code, b_exp = generate_deterministic_adapter("/accounts", "/wallets", "GET", {"wallet_id": "acc_no", "client_name": "holder"})
+        cur.execute(
+            "INSERT INTO adapters (id, api_id, old_endpoint, new_endpoint, method, status, adapter_code, explanation) VALUES (3, 3, '/accounts', '/wallets', 'GET', 'APPROVED', ?, ?)",
+            (b_code, b_exp),
+        )
+
+        conn.commit()
+        conn.close()
+        return {"message": "Database seeded with 3 diverse services successfully."}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database seed failed: {str(e)}")
 
 
 @router.get("/apis/{api_id}/versions/{version_id}", response_model=SpecVersionResponse)

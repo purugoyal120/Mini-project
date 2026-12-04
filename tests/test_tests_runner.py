@@ -48,3 +48,19 @@ def test_list_test_runs_and_summary():
     assert summary["total_runs"] >= 5
     assert summary["passed_runs"] >= 5
     assert summary["pass_rate"] == 100.0
+
+
+def test_dynamic_per_api_regression_suite():
+    """
+    Seeds sample services into test DB and triggers regression suite specifically against
+    Service #2 (E-Commerce Products -> Items) to verify live per-service test validation.
+    """
+    seed_res = client.post("/api/database/seed")
+    assert seed_res.status_code == 200
+
+    res = client.post("/api/tests/run?api_id=2")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["total_tests"] == 5
+    assert data["passed"] == 5
+    assert "E-Commerce Catalog Service" in data["results"][0]["test_name"]
