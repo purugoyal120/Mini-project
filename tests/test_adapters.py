@@ -1,9 +1,3 @@
-"""
-Automated Pytest Suite for Module 3: AI Adapter Generator.
-Tests adapter generation, compilation, lifecycle (Draft -> Approved/Rejected),
-and verification that transformation logic executes correctly.
-"""
-
 import pytest
 from fastapi.testclient import TestClient
 from backend.app.main import app
@@ -11,7 +5,6 @@ from backend.app.database.db import init_db
 from backend.app.services.adapter_service import generate_deterministic_adapter
 
 client = TestClient(app)
-
 
 @pytest.fixture(autouse=True)
 def setup_database():
@@ -65,8 +58,6 @@ def test_adapter_generation_and_compilation():
 
     assert "name" in transformed
     assert transformed["name"] == "Sugam"
-
-
 def test_adapter_approval_workflow():
     """
     Tests the Human-in-the-Loop lifecycle:
@@ -81,35 +72,26 @@ def test_adapter_approval_workflow():
         res = client.post("/api/adapters/generate", json={"api_id": api_id, "old_endpoint": "/users", "new_endpoint": "/customers"})
         adapter_id = res.json()["id"]
 
-    # Approve adapter
     appr_res = client.post(f"/api/adapters/{adapter_id}/approve")
     assert appr_res.status_code == 200
     assert appr_res.json()["status"] == "APPROVED"
-
-    # Reject adapter
     rej_res = client.post(f"/api/adapters/{adapter_id}/reject")
     assert rej_res.status_code == 200
     assert rej_res.json()["status"] == "REJECTED"
-
-
 def test_adapter_code_manual_edit():
     """
     Tests updating the adapter code manually before deployment.
     """
     adapters_res = client.get("/api/adapters")
     adapter_id = adapters_res.json()[0]["id"]
-
     custom_code = "# Custom reviewed adapter code\ndef transform_request(p, m): return '/v2/customers', m"
     update_res = client.put(f"/api/adapters/{adapter_id}", json={"adapter_code": custom_code})
     assert update_res.status_code == 200
     assert update_res.json()["adapter_code"] == custom_code
-
-
 def test_adapter_ast_security_sandbox():
     """Verifies AST security validation rejects unsafe imports, calls, and dunder escapes."""
     adapters_res = client.get("/api/adapters")
     adapter_id = adapters_res.json()[0]["id"]
-
     unsafe_payloads = [
         "import os\ndef transform_request(p, m): return p, m",
         "def transform_request(p, m): eval('1+1'); return p, m",
