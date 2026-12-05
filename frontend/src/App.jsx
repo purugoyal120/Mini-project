@@ -75,7 +75,7 @@ export default function App() {
     }
   };
 
-  const fetchDashboardData = async () => {
+  const fetchDashboardData = async (overrideApiId = undefined) => {
     try {
       const [statsRes, apisRes, adpRes, testsRes, sumRes] = await Promise.all([
         safeJson('/api/dashboard/stats', null),
@@ -98,8 +98,11 @@ export default function App() {
         setTestSummary(sumRes);
       }
 
-      if (safeApis.length > 0 && !safeApis.find(a => a.id.toString() === selectedApiId)) {
+      const activeId = overrideApiId !== undefined ? overrideApiId : selectedApiId;
+      if (safeApis.length > 0 && !safeApis.find(a => a.id.toString() === activeId)) {
         setSelectedApiId(safeApis[0].id.toString());
+      } else if (safeApis.length === 0) {
+        setSelectedApiId('');
       }
     } catch (err) {
       console.error('Failed to load dashboard data:', err);
@@ -112,6 +115,8 @@ export default function App() {
       setVersions([]);
       setDiffOldVer('');
       setDiffNewVer('');
+      setSelectedAdapter(null);
+      setProxyPath('');
       return;
     }
     safeJson(`/api/apis/${selectedApiId}/versions`, [])
@@ -130,23 +135,9 @@ export default function App() {
         }
       });
 
-    setDirectResponse(null);
-    setProxyResponse(null);
-    setDiffResult(null);
-    setUploadFeedback(null);
-  }, [selectedApiId]);
-
-  // Keep adapter selection, target base_url input, and proxyPath synced when apis/adapters update
-  useEffect(() => {
-    if (!selectedApiId) return;
-    const apiObj = apis.find(a => a.id.toString() === selectedApiId.toString());
-    setEditBaseUrl(apiObj?.base_url || '');
-
     const serviceAdapters = adapters.filter(a => a.api_id.toString() === selectedApiId.toString());
     const preferred = serviceAdapters.find(a => a.status === 'APPROVED') || serviceAdapters[0] || null;
     setSelectedAdapter(preferred);
-    setEditedAdapterCode(preferred?.adapter_code || '');
-
     if (preferred) {
       setProxyPath(preferred.old_endpoint);
     } else if (selectedApiId === '2') {
@@ -158,6 +149,30 @@ export default function App() {
     } else {
       setProxyPath('');
     }
+
+    setDirectResponse(null);
+    setProxyResponse(null);
+    setDiffResult(null);
+    setUploadFeedback(null);
+  }, [selectedApiId]);
+
+  // Keep adapter details & base_url synced on refreshes without overriding user's active selection/input
+  useEffect(() => {
+    if (!selectedApiId) return;
+    const apiObj = apis.find(a => a.id.toString() === selectedApiId.toString());
+    setEditBaseUrl(apiObj?.base_url || '');
+
+    const serviceAdapters = adapters.filter(a => a.api_id.toString() === selectedApiId.toString());
+    setSelectedAdapter((prev) => {
+      if (prev && prev.api_id.toString() === selectedApiId.toString()) {
+        return serviceAdapters.find(a => a.id === prev.id) || serviceAdapters[0] || null;
+      }
+      const preferred = serviceAdapters.find(a => a.status === 'APPROVED') || serviceAdapters[0] || null;
+      if (preferred && !proxyPath) {
+        setProxyPath(preferred.old_endpoint);
+      }
+      return preferred;
+    });
   }, [selectedApiId, adapters, apis]);
 
   useEffect(() => {
@@ -240,7 +255,7 @@ export default function App() {
       if (res.ok) {
         notify(`Deleted service '${currentApi.name}'`);
         setSelectedApiId('');
-        await fetchDashboardData();
+        await fetchDashboardData('');
       } else {
         const err = await res.json();
         notify(err.detail || 'Delete failed', 'error');
@@ -437,6 +452,8 @@ export default function App() {
         const updated = await res.json();
         notify(`Adapter #${adapterId} approved and active in proxy`);
         setSelectedAdapter(updated);
+        if (updated.old_endpoint) setProxyPath(updated.old_endpoint);
+        if (updated.method) setProxyMethod(updated.method);
         fetchDashboardData();
       }
     } catch {
@@ -451,6 +468,8 @@ export default function App() {
         const updated = await res.json();
         notify(`Adapter #${adapterId} rejected and deactivated`);
         setSelectedAdapter(updated);
+        if (updated.old_endpoint) setProxyPath(updated.old_endpoint);
+        if (updated.method) setProxyMethod(updated.method);
         fetchDashboardData();
       }
     } catch {
