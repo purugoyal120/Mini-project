@@ -1926,9 +1926,14 @@ export default function App() {
                         <div className="bg-slate-900 text-slate-100 p-3 rounded-lg font-mono text-xs max-h-[220px] overflow-auto shadow-inner">
                           <pre>{typeof proxyResponse.body === 'string' ? proxyResponse.body : JSON.stringify(proxyResponse.body, null, 2)}</pre>
                         </div>
-                        {proxyResponse.headers?.proxied === 'true' && (
+                        {proxyResponse.headers?.proxied === 'true' && proxyResponse.status < 400 && (
                           <div className="p-2.5 bg-emerald-100 border border-emerald-300 rounded text-[11px] text-emerald-900 leading-relaxed">
                             ✓ <strong>Zero-Downtime Restored ({proxyResponse.headers.upstreamMode}):</strong> Proxy intercepted <code>{proxyResponse.headers.originalPath}</code>, routed to <code>{proxyResponse.headers.targetPath}</code> in memory, and reconstructed expected fields.
+                          </div>
+                        )}
+                        {proxyResponse.headers?.proxied === 'true' && proxyResponse.status >= 400 && (
+                          <div className="p-2.5 bg-amber-100 border border-amber-300 rounded text-[11px] text-amber-950 leading-relaxed">
+                            ⚠️ <strong>Route Target Mismatch (HTTP {proxyResponse.status}):</strong> Proxy rewrote <code>{proxyResponse.headers.originalPath}</code> → <code>{proxyResponse.headers.targetPath}</code>, but <code>{proxyResponse.headers.targetPath}</code> was not found on upstream. Use the exact path from your uploaded latest OpenAPI spec.
                           </div>
                         )}
                       </div>

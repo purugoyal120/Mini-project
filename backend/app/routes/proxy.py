@@ -69,9 +69,10 @@ async def dynamic_spec_mock_service(api_id: int, path: str, request: Request):
         if api_id == 1 and normalized_path == "/customers":
             return {"id": 1, "full_name": "Sugam", "email": "sugam@example.com", "tier": "premium"}
 
+        available = ", ".join(paths.keys()) if paths else "(none)"
         raise HTTPException(
             status_code=404,
-            detail=f"Route '{normalized_path}' was removed or does not exist in Version {row['version_tag']}.",
+            detail=f"Route '{normalized_path}' was removed or does not exist in Version {row['version_tag']}. Available routes in v{row['version_tag']}: {available}",
         )
 
     path_item = paths[normalized_path]
