@@ -3,7 +3,7 @@ AI Adapter Generator Routes.
 Generates, inspects, and manages adapter translation code with a human-in-the-loop approval workflow.
 """
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from typing import List, Optional
 import json
 
@@ -20,7 +20,7 @@ router = APIRouter(prefix="/api/adapters", tags=["AI Adapter Generator"])
 
 
 @router.post("/generate", response_model=AdapterResponse, status_code=status.HTTP_201_CREATED)
-def generate_adapter(payload: AdapterGenerateRequest):
+def generate_adapter(payload: AdapterGenerateRequest, request: Request):
     """
     Generates Python adapter code for detected breaking changes.
     The adapter is saved in 'DRAFT' status requiring developer review/approval before activation.
@@ -112,13 +112,15 @@ def generate_adapter(payload: AdapterGenerateRequest):
     old_endpoint = old_endpoint or "/users"
     new_endpoint = new_endpoint or "/customers"
 
-    # Step 3: Generate adapter code via AI / Deterministic Engine
+    # Step 3: Generate adapter code via Live LLM or Semantic AI Synthesizer
     code, explanation = generate_adapter_for_changes(
         old_endpoint=old_endpoint,
         new_endpoint=new_endpoint,
         method=method,
         changes=changes_records,
         custom_field_mappings=payload.field_mappings,
+        ai_api_key=request.headers.get("x-ai-api-key") or None,
+        ai_provider=request.headers.get("x-ai-provider") or "auto",
     )
 
     # Step 4: Persist adapter in DRAFT status

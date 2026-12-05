@@ -10,7 +10,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DB_DIR = BASE_DIR / "database"
 DB_PATH = DB_DIR / "apibridge.db"
 
-# AI Integration Keys (Groq or OpenAI)
+# AI Integration Keys (Gemini, Groq, or OpenAI)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 

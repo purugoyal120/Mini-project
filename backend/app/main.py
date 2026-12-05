@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .database.db import init_db, get_db_revision, bump_db_revision, DEFAULT_SEED_REVISION
-from .routes import apis, changes, adapters, proxy, tests_runner
+from .routes import apis, changes, adapters, proxy, tests_runner, ai
 
 
 @asynccontextmanager
@@ -85,6 +85,7 @@ async def revision_sync_middleware(request: Request, call_next):
         path.startswith("/api/")
         and not path.startswith("/api/state/")
         and not path.startswith("/api/database/")
+        and path not in ("/api/ai/status", "/api/ai/test-connection", "/api/ai/suggest-mapping", "/api/ai/analyze-diff", "/api/ai/generate-contracts", "/api/ai/autonomous-pipeline")
         and request.method in ("POST", "PUT", "DELETE", "PATCH")
         and response.status_code < 400
     ):
@@ -113,6 +114,7 @@ app.include_router(changes.router)
 app.include_router(adapters.router)
 app.include_router(proxy.router)
 app.include_router(tests_runner.router)
+app.include_router(ai.router)
 
 
 # Frontend Dist Path

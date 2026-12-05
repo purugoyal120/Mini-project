@@ -160,19 +160,54 @@ def get_request_body_schema(
     return {}, []
 
 
-def are_names_similar(name1: str, name2: str) -> bool:
+_SYNONYM_GROUPS = [
+    {"user", "users", "customer", "customers", "client", "clients", "member", "members", "profile", "profiles"},
+    {"product", "products", "item", "items", "goods", "catalog", "listing", "listings"},
+    {"order", "orders", "delivery", "deliveries", "shipment", "shipments", "parcel", "parcels", "booking", "bookings"},
+    {"account", "accounts", "wallet", "wallets", "acc", "balance", "balances"},
+    {"name", "full_name", "fullname", "title", "holder", "client_name", "username"},
+    {"id", "uid", "acc_no", "wallet_id", "item_id", "tracking_id", "tracking_no", "order_id"},
+    {"email", "mail", "email_address", "contact"},
+    {"driver", "agent", "courier", "rider"},
+    {"price", "cost", "amount", "total", "fee"},
+]
+
+
+def semantic_similarity(name1: str, name2: str) -> float:
     """
-    Heuristic check if two names are likely renames of each other
-    (e.g., 'name' and 'full_name', or '/users' and '/customers').
+    Computes a semantic + lexical similarity score in [0.0, 1.0] between two
+    API route or schema field names using domain synonyms, token overlap, and sequence matching.
     """
     n1 = name1.strip("/").lower()
     n2 = name2.strip("/").lower()
-
+    if not n1 or not n2:
+        return 0.0
+    if n1 == n2:
+        return 1.0
     if n1 in n2 or n2 in n1:
-        return True
+        return 0.85
 
-    ratio = difflib.SequenceMatcher(None, n1, n2).ratio()
-    return ratio >= 0.5
+    tokens1 = {t for t in n1.replace("-", "_").replace("/", "_").split("_") if t}
+    tokens2 = {t for t in n2.replace("-", "_").replace("/", "_").split("_") if t}
+
+    for group in _SYNONYM_GROUPS:
+        if (n1 in group and n2 in group) or (tokens1 & group and tokens2 & group):
+            return 0.82
+
+    if tokens1 and tokens2:
+        jaccard = len(tokens1 & tokens2) / len(tokens1 | tokens2)
+        if jaccard >= 0.4:
+            return max(0.75, jaccard)
+
+    return round(difflib.SequenceMatcher(None, n1, n2).ratio(), 3)
+
+
+def are_names_similar(name1: str, name2: str) -> bool:
+    """
+    Semantic + lexical heuristic check if two names are likely renames of each other
+    (e.g., 'name' and 'full_name', '/users' and '/customers', or '/deliveries' and '/shipments').
+    """
+    return semantic_similarity(name1, name2) >= 0.5
 
 
 def _match_renamed_fields(

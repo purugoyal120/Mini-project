@@ -73,6 +73,26 @@ export default function App() {
   const [proxyResponse, setProxyResponse] = useState(null);
   const [proxyLoading, setProxyLoading] = useState(false);
 
+  // AI Engine & Semantic Analysis States
+  const readAiConfig = () => {
+    try {
+      const raw = sessionStorage.getItem('apibridge_ai_config');
+      if (raw) return JSON.parse(raw);
+    } catch {}
+    return { provider: 'auto', apiKey: '' };
+  };
+  const initAi = readAiConfig();
+  const aiConfigRef = useRef(initAi);
+  const [aiModalOpen, setAiModalOpen] = useState(false);
+  const [aiProvider, setAiProvider] = useState(initAi.provider || 'auto');
+  const [aiApiKey, setAiApiKey] = useState(initAi.apiKey || '');
+  const [aiStatus, setAiStatus] = useState({ llm_configured: false, engine_name: 'Built-in Semantic AI Engine', mode: 'Local Semantic NLP' });
+  const [aiAnalysis, setAiAnalysis] = useState(null);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiSuggestInfo, setAiSuggestInfo] = useState(null);
+  const [autoPilotApprove, setAutoPilotApprove] = useState(true);
+  const [autonomousSummary, setAutonomousSummary] = useState(null);
+
   const notify = (msg, type = 'success') => {
     setNotification({ msg, type });
     setTimeout(() => setNotification(null), 4000);
@@ -99,6 +119,10 @@ export default function App() {
     const headers = { ...(options.headers || {}) };
     if (revisionRef.current) {
       headers['X-APIBridge-Revision'] = revisionRef.current;
+    }
+    if (aiConfigRef.current?.apiKey) {
+      headers['X-AI-Api-Key'] = aiConfigRef.current.apiKey;
+      headers['X-AI-Provider'] = aiConfigRef.current.provider || 'auto';
     }
     const res = await fetch(url, { ...options, headers, cache: 'no-store' });
 
@@ -160,8 +184,183 @@ export default function App() {
     persistSyncState(rev, { ...snapshotRef.current, revision: rev, adapters: nextAdapters });
   };
 
+  const fetchAiStatus = async () => {
+    try {
+      const res = await apiFetch('/api/ai/status');
+      if (res.ok) {
+        setAiStatus(await res.json());
+      }
+    } catch {}
+  };
+
+  const handleSaveAiConfig = async (clearKey = false) => {
+    const nextCfg = clearKey
+      ? { provider: 'auto', apiKey: '' }
+      : { provider: aiProvider, apiKey: aiApiKey.trim() };
+    if (clearKey) {
+      setAiProvider('auto');
+      setAiApiKey('');
+    }
+    aiConfigRef.current = nextCfg;
+    try {
+      sessionStorage.setItem('apibridge_ai_config', JSON.stringify(nextCfg));
+    } catch {}
+
+    setAiLoading(true);
+    try {
+      await fetchAiStatus();
+      if (nextCfg.apiKey) {
+        const res = await apiFetch('/api/ai/test-connection', { method: 'POST' });
+        const data = await res.json();
+        if (res.ok && data.connected) {
+          notify(data.message);
+          setAiModalOpen(false);
+        } else {
+          notify(data.detail || data.message || 'Invalid LLM key', 'error');
+        }
+      } else {
+        notify('Switched to Built-in Semantic AI Engine');
+        setAiModalOpen(false);
+      }
+    } catch {
+      notify('Could not verify AI settings', 'error');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleAnalyzeWithAi = async () => {
+    if (!selectedApiId) return;
+    setAiLoading(true);
+    try {
+      const res = await apiFetch('/api/ai/analyze-diff', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          api_id: parseInt(selectedApiId, 10),
+          old_version_id: diffOldVer ? parseInt(diffOldVer, 10) : null,
+          new_version_id: diffNewVer ? parseInt(diffNewVer, 10) : null,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setAiAnalysis(data);
+        notify(`AI Analysis complete via ${data.engine}`);
+      } else {
+        const err = await res.json();
+        notify(err.detail || 'AI analysis requires v1 and v2 specs', 'error');
+      }
+    } catch {
+      notify('AI analysis error', 'error');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleSuggestMapping = async () => {
+    if (!selectedApiId) {
+      notify('Select a service first', 'error');
+      return;
+    }
+    setAiLoading(true);
+    try {
+      const res = await apiFetch('/api/ai/suggest-mapping', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_id: parseInt(selectedApiId, 10) }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setCustomMethod(data.method || 'GET');
+        setCustomOldEp(data.old_endpoint || '');
+        setCustomNewEp(data.new_endpoint || '');
+        const pairs = Object.entries(data.field_mappings || {}).map(([k, v]) => `${k}:${v}`);
+        setCustomMappingsStr(pairs.join(', '));
+        setAiSuggestInfo(data);
+        notify(`AI suggested ${data.old_endpoint} → ${data.new_endpoint} (${data.confidence_percent}% match via ${data.engine})`);
+      } else {
+        const err = await res.json();
+        notify(err.detail || 'Upload v1 and v2 specs first for AI auto-detect', 'error');
+      }
+    } catch {
+      notify('AI suggestion request failed', 'error');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleRunAutonomousPipeline = async (targetApiId = selectedApiId, approveFlag = autoPilotApprove) => {
+    if (!targetApiId) {
+      notify('Select or register a service first', 'error');
+      return;
+    }
+    setAiLoading(true);
+    try {
+      const res = await apiFetch('/api/ai/autonomous-pipeline', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_id: parseInt(targetApiId, 10), auto_approve: approveFlag }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.snapshot) {
+          persistSyncState(data.revision || data.snapshot.revision, data.snapshot);
+        }
+        setAiAnalysis(data.ai_analysis);
+        setSelectedAdapter(data.adapter);
+        if (data.adapter?.old_endpoint) setProxyPath(data.adapter.old_endpoint);
+        if (data.adapter?.method) setProxyMethod(data.adapter.method);
+        setAutonomousSummary(data);
+        await fetchDashboardData(targetApiId.toString());
+        notify(
+          `Autonomous AI Pipeline complete: ${data.breaking_count} breaking change(s), Adapter #${data.adapter.id} (${data.adapter.status}), ${data.test_summary.passed}/${data.test_summary.total} tests passed`
+        );
+      } else {
+        const err = await res.json();
+        notify(err.detail || 'Autonomous pipeline failed', 'error');
+      }
+    } catch {
+      notify('Autonomous pipeline request failed', 'error');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleAiGenerateSpecsOnly = async () => {
+    if (!selectedApiId) {
+      notify('Register a service on the left first', 'error');
+      return;
+    }
+    setAiLoading(true);
+    try {
+      const genRes = await apiFetch('/api/ai/generate-contracts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_id: parseInt(selectedApiId, 10) }),
+      });
+      if (!genRes.ok) {
+        const err = await genRes.json();
+        notify(err.detail || 'Could not generate contracts', 'error');
+        return;
+      }
+      const genData = await genRes.json();
+      if (genData.snapshot) {
+        persistSyncState(genData.revision || genData.snapshot.revision, genData.snapshot);
+      }
+      await fetchDashboardData(selectedApiId);
+      const msg = `AI generated v1.0.0 & v2.0.0 specs for ${currentApi.name} (${genData.engine}).`;
+      setUploadFeedback({ type: 'success', msg });
+      notify(msg);
+    } catch {
+      notify('AI contract generation failed', 'error');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
   useEffect(() => {
     fetchDashboardData();
+    fetchAiStatus();
   }, []);
 
   const fetchDashboardData = async (overrideApiId = undefined) => {
@@ -255,6 +454,9 @@ export default function App() {
     setDirectResponse(null);
     setProxyResponse(null);
     setDiffResult(null);
+    setAiAnalysis(null);
+    setAiSuggestInfo(null);
+    setAutonomousSummary(null);
     setUploadFeedback(null);
   }, [selectedApiId]);
 
@@ -537,6 +739,7 @@ export default function App() {
         setDiffResult(data);
         notify(`AST Diff complete: ${data.summary.breaking} breaking changes detected`);
         await fetchDashboardData(selectedApiId);
+        handleAnalyzeWithAi();
       } else {
         const err = await res.json();
         notify(err.detail || 'Diff failed', 'error');
@@ -1024,6 +1227,69 @@ export default function App() {
         </div>
       )}
 
+      {aiModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-200">
+            <div className="p-4 border-b border-slate-200 flex justify-between items-center bg-slate-50">
+              <div>
+                <h4 className="font-bold text-sm text-slate-900">AI Engine Settings</h4>
+                <p className="text-[11px] text-slate-500">Connect Google Gemini, Groq, or OpenAI — or use Built-in Semantic AI</p>
+              </div>
+              <button
+                onClick={() => setAiModalOpen(false)}
+                className="text-slate-400 hover:text-slate-800 font-bold text-sm px-2 py-1"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <div className="p-2.5 bg-indigo-50 border border-indigo-200 rounded-lg text-indigo-900">
+                <strong>Active Mode:</strong> {aiStatus.engine_name}
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Provider</label>
+                <select
+                  value={aiProvider}
+                  onChange={(e) => setAiProvider(e.target.value)}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs"
+                >
+                  <option value="auto">Auto-Detect from Key (Recommended)</option>
+                  <option value="gemini">Google Gemini 2.5 Flash (AIza...)</option>
+                  <option value="groq">Groq Llama 3.3 70B (gsk_...)</option>
+                  <option value="openai">OpenAI GPT-4o-mini (sk-...)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">API Key (Optional, stored in session only)</label>
+                <input
+                  type="password"
+                  placeholder="Paste AIza... (Gemini), gsk_... (Groq), or sk-..."
+                  value={aiApiKey}
+                  onChange={(e) => setAiApiKey(e.target.value)}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 font-mono text-xs"
+                />
+              </div>
+              <div className="flex gap-2 pt-2">
+                <button
+                  onClick={() => handleSaveAiConfig(false)}
+                  disabled={aiLoading}
+                  className="flex-1 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold py-2 rounded-lg transition"
+                >
+                  {aiLoading ? 'Verifying...' : 'Save & Verify AI'}
+                </button>
+                <button
+                  onClick={() => handleSaveAiConfig(true)}
+                  disabled={aiLoading}
+                  className="px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold py-2 rounded-lg transition"
+                >
+                  Use Built-in
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {specViewerContent && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden">
@@ -1086,6 +1352,18 @@ export default function App() {
                 )}
               </select>
             </div>
+
+            <button
+              onClick={() => setAiModalOpen(true)}
+              className={`text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border transition ${
+                aiStatus.llm_configured
+                  ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border-emerald-200'
+                  : 'text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border-indigo-200'
+              }`}
+              title="Configure Live LLM (Gemini/Groq/OpenAI) or Built-in Semantic AI"
+            >
+              AI: {aiStatus.llm_configured ? aiStatus.engine_name : 'Semantic Engine'}
+            </button>
 
             <button
               onClick={handleResetDatabase}
@@ -1328,6 +1606,15 @@ export default function App() {
                     <button type="button" onClick={() => fillSampleSpec('hospital', '2.0.0')} className="text-indigo-600 hover:underline text-[11px]">
                       v2
                     </button>
+                    <span className="text-slate-300">|</span>
+                    <button
+                      type="button"
+                      onClick={handleAiGenerateSpecsOnly}
+                      disabled={aiLoading || !selectedApiId}
+                      className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2 py-0.5 rounded transition disabled:opacity-50"
+                    >
+                      {aiLoading ? 'Generating...' : 'AI Generate v1 & v2'}
+                    </button>
                   </div>
                 </div>
 
@@ -1491,6 +1778,14 @@ export default function App() {
                 >
                   {loading ? 'Analyzing Contracts...' : 'Compare Contracts'}
                 </button>
+
+                <button
+                  onClick={handleAnalyzeWithAi}
+                  disabled={aiLoading || versions.length < 2}
+                  className="bg-slate-900 hover:bg-black disabled:opacity-50 text-white text-xs font-semibold px-4 py-2.5 rounded-lg transition"
+                >
+                  {aiLoading ? 'AI Thinking...' : 'AI Migration Analysis'}
+                </button>
               </div>
               {versions.length < 2 && (
                 <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
@@ -1498,6 +1793,46 @@ export default function App() {
                 </p>
               )}
             </div>
+
+            {aiAnalysis && (
+              <div className="bg-indigo-50/60 border border-indigo-200 rounded-xl p-5 shadow-sm space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-sm text-indigo-950">AI Migration Impact Summary</span>
+                    <span className="text-[11px] font-semibold bg-white text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded-md">
+                      {aiAnalysis.engine}
+                    </span>
+                  </div>
+                  <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded uppercase ${
+                    aiAnalysis.risk_level === 'HIGH'
+                      ? 'bg-rose-600 text-white'
+                      : aiAnalysis.risk_level === 'MEDIUM'
+                      ? 'bg-amber-500 text-white'
+                      : 'bg-emerald-600 text-white'
+                  }`}>
+                    Risk: {aiAnalysis.risk_level}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-700 leading-relaxed">{aiAnalysis.summary}</p>
+                {aiAnalysis.recommended_adapters?.map((rec, idx) => (
+                  <div key={idx} className="bg-white border border-indigo-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div>
+                      <div className="font-mono font-bold text-slate-800">
+                        {rec.method} {rec.old_endpoint} → {rec.new_endpoint}
+                        <span className="ml-2 text-indigo-600">({rec.confidence_percent}% confidence)</span>
+                      </div>
+                      <div className="text-slate-500 mt-0.5">{rec.reason}</div>
+                    </div>
+                    <button
+                      onClick={() => handleGenerateAdapterDynamic(rec.old_endpoint, rec.new_endpoint, rec.method, rec.field_mappings)}
+                      className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold px-3 py-1.5 rounded-lg transition"
+                    >
+                      Synthesize AI Fix →
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {diffResult && (
               <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
@@ -1636,7 +1971,22 @@ export default function App() {
 
                 {/* Custom Adapter Synthesizer */}
                 <div className="pt-4 border-t border-slate-200 space-y-2.5">
-                  <span className="font-bold text-xs text-slate-800 block">Custom Adapter Synthesizer</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-xs text-slate-800">Custom Adapter Synthesizer</span>
+                    <button
+                      type="button"
+                      onClick={handleSuggestMapping}
+                      disabled={aiLoading}
+                      className="text-[11px] font-semibold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded transition"
+                    >
+                      {aiLoading ? 'Scanning...' : 'AI Auto-Detect'}
+                    </button>
+                  </div>
+                  {aiSuggestInfo && (
+                    <div className="p-2 bg-indigo-50/70 border border-indigo-200 rounded text-[11px] text-indigo-900">
+                      <strong>{aiSuggestInfo.engine}</strong> ({aiSuggestInfo.confidence_percent}% match): {aiSuggestInfo.reason}
+                    </div>
+                  )}
                   <div className="space-y-2 text-xs">
                     <div className="flex gap-2">
                       <select

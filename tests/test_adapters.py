@@ -101,3 +101,150 @@ def test_adapter_ast_security_sandbox():
         res = client.put(f"/api/adapters/{adapter_id}", json={"adapter_code": bad_code})
         assert res.status_code == 400
         assert "validation failed" in res.json()["detail"].lower()
+
+
+def test_ai_intelligence_and_semantic_mapping():
+    """Verifies AI status, semantic synonym auto-detection (/deliveries -> /shipments), and AI diff analysis."""
+    import json
+
+    st = client.get("/api/ai/status")
+    assert st.status_code == 200
+    assert "engine_name" in st.json()
+
+    reg = client.post("/api/apis", json={"name": "AI Delivery Check Service"})
+    api_id = reg.json()["id"] if reg.status_code == 201 else [
+        a["id"] for a in client.get("/api/apis").json() if a["name"] == "AI Delivery Check Service"
+    ][0]
+
+    v1 = {
+        "openapi": "3.0.0",
+        "paths": {
+            "/deliveries": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "ok",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "tracking_id": {"type": "string"},
+                                            "agent": {"type": "string"},
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        },
+    }
+    v2 = {
+        "openapi": "3.0.0",
+        "paths": {
+            "/shipments": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "ok",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "tracking_no": {"type": "string"},
+                                            "courier": {"type": "string"},
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        },
+    }
+    client.post(f"/api/apis/{api_id}/versions", json={"version_tag": "1.0.0", "spec_content": json.dumps(v1)})
+    client.post(f"/api/apis/{api_id}/versions", json={"version_tag": "2.0.0", "spec_content": json.dumps(v2)})
+
+    sug = client.post("/api/ai/suggest-mapping", json={"api_id": api_id})
+    assert sug.status_code == 200
+    sdata = sug.json()
+    assert sdata["old_endpoint"] == "/deliveries"
+    assert sdata["new_endpoint"] == "/shipments"
+    assert sdata["confidence_percent"] >= 50
+    assert sdata["field_mappings"].get("tracking_no") == "tracking_id"
+
+    ana = client.post("/api/ai/analyze-diff", json={"api_id": api_id})
+    assert ana.status_code == 200
+    adata = ana.json()
+    assert adata["risk_level"] in ("HIGH", "MEDIUM")
+    assert adata["breaking_count"] >= 1
+    assert len(adata["recommended_adapters"]) >= 1
+
+    client.delete(f"/api/apis/{api_id}")
+
+
+def test_live_llm_header_and_ast_guard(monkeypatch):
+    """Verifies X-AI-Api-Key auto-detection (Gemini) + AST validation on generated LLM code."""
+    import backend.app.services.adapter_service as adp_svc
+
+    res_status = client.get("/api/ai/status", headers={"X-AI-Api-Key": "AIzaFakeDemoKey12345"})
+    assert res_status.status_code == 200
+    assert res_status.json()["llm_configured"] is True
+    assert res_status.json()["provider"] == "gemini"
+
+    # Mock LLM HTTP output containing valid Python adapter
+    def fake_llm_text(prompt, system_prompt, ai_api_key=None, ai_provider="auto"):
+        return (
+            "```python\n"
+            "def transform_request(path, method, headers=None, query_params=None, body=None):\n"
+            "    return '/customers', method, dict(headers or {}), dict(query_params or {}), body\n\n"
+            "def transform_response(status_code, response_data):\n"
+            "    return response_data\n"
+            "```",
+            "Google Gemini 2.5 Flash",
+        )
+
+    monkeypatch.setattr(adp_svc, "_call_llm_text", fake_llm_text)
+    code, exp = adp_svc.generate_adapter_for_changes(
+        "/users", "/customers", "GET", [], ai_api_key="AIzaFakeDemoKey12345"
+    )
+    assert "Google Gemini 2.5 Flash" in exp
+    assert "transform_request" in code
+
+
+def test_autonomous_pipeline_end_to_end():
+    """Verifies 1-click AI contract generation + autonomous diff -> synthesize -> approve -> proxy -> tests."""
+    reg = client.post("/api/apis", json={"name": "Auto Logistics Service"})
+    api_id = reg.json()["id"] if reg.status_code == 201 else [
+        a["id"] for a in client.get("/api/apis").json() if a["name"] == "Auto Logistics Service"
+    ][0]
+
+    gen = client.post("/api/ai/generate-contracts", json={"api_id": api_id})
+    assert gen.status_code == 200
+    gdata = gen.json()
+    assert gdata["v1"]["version_tag"] == "1.0.0"
+    assert gdata["v2"]["version_tag"] == "2.0.0"
+
+    pipe = client.post("/api/ai/autonomous-pipeline", json={"api_id": api_id, "auto_approve": True})
+    assert pipe.status_code == 200
+    pdata = pipe.json()
+    assert pdata["breaking_count"] >= 1
+    assert pdata["adapter"]["status"] == "APPROVED"
+    assert pdata["test_summary"]["passed"] >= 4
+    assert pdata["test_summary"]["failed"] == 0
+
+    # Verify the autonomously created adapter heals the legacy route immediately
+    old_ep = pdata["adapter"]["old_endpoint"]
+    direct_res = client.get(f"/mock/{api_id}{old_ep}")
+    assert direct_res.status_code == 404
+    proxy_res = client.get(f"/proxy/{api_id}{old_ep}")
+    assert proxy_res.status_code == 200
+    assert proxy_res.headers.get("x-apibridge-proxied") == "true"
+
+    client.delete(f"/api/apis/{api_id}")
+
+
