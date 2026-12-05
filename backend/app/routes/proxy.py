@@ -13,11 +13,11 @@ from ..services.proxy_service import load_adapter_executables, execute_upstream_
 from ..services.spec_service import generate_mock_data_from_schema
 from ..services.diff_engine import get_response_schema
 from ..database.db import get_db
-from ..config import HOST, PORT
 
 router = APIRouter(tags=["Dynamic Adapter Proxy"])
 
-MOCK_BASE_URL = f"http://{HOST}:{PORT}/mock"
+# Internal ASGI virtual host for built-in dynamic mock engine (works across any cloud PORT/HOST)
+MOCK_BASE_URL = "http://127.0.0.1/mock"
 
 
 def _get_api_base_url(api_id: int) -> Optional[str]:

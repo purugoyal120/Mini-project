@@ -5,6 +5,8 @@ Beginner-friendly implementation using Python's standard sqlite3 module.
 
 import sqlite3
 import os
+import shutil
+import tempfile
 from pathlib import Path
 
 # Path to the SQLite database file
@@ -15,13 +17,33 @@ DB_PATH = DB_DIR / "apibridge.db"
 TEST_DB_PATH = DB_DIR / "test_apibridge.db"
 
 
+def _resolve_db_path() -> Path:
+    """
+    Determines the active SQLite path:
+    - Pytest: isolated test_apibridge.db
+    - Vercel Serverless (read-only deployment FS): writable /tmp/apibridge.db seeded from bundled DB
+    - Local / Docker: backend/database/apibridge.db
+    """
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        DB_DIR.mkdir(parents=True, exist_ok=True)
+        return TEST_DB_PATH
+
+    if os.getenv("VERCEL") or os.getenv("VERCEL_ENV"):
+        tmp_db = Path(tempfile.gettempdir()) / "apibridge.db"
+        if not tmp_db.exists() and DB_PATH.exists():
+            shutil.copyfile(DB_PATH, tmp_db)
+        return tmp_db
+
+    DB_DIR.mkdir(parents=True, exist_ok=True)
+    return DB_PATH
+
+
 def get_db():
     """
     Creates and returns a connection to the SQLite database.
     Row factory is set to sqlite3.Row so query results behave like Python dictionaries.
     """
-    DB_DIR.mkdir(parents=True, exist_ok=True)
-    active_path = TEST_DB_PATH if "PYTEST_CURRENT_TEST" in os.environ else DB_PATH
+    active_path = _resolve_db_path()
     conn = sqlite3.connect(active_path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
