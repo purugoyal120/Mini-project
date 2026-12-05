@@ -3,13 +3,13 @@
   "buildCommand": "cd frontend && npm install --legacy-peer-deps && npm run build",
   "outputDirectory": "frontend/dist",
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index" },
-    { "source": "/proxy/(.*)", "destination": "/api/index" },
-    { "source": "/mock/(.*)", "destination": "/api/index" },
-    { "source": "/docs", "destination": "/api/index" },
-    { "source": "/docs/(.*)", "destination": "/api/index" },
-    { "source": "/redoc", "destination": "/api/index" },
-    { "source": "/openapi.json", "destination": "/api/index" },
-    { "source": "/health", "destination": "/api/index" }
+    { "source": "/api/(.*)", "destination": "/api/index?__route=/api/$1" },
+    { "source": "/proxy/(.*)", "destination": "/api/index?__route=/proxy/$1" },
+    { "source": "/mock/(.*)", "destination": "/api/index?__route=/mock/$1" },
+    { "source": "/docs", "destination": "/api/index?__route=/docs" },
+    { "source": "/docs/(.*)", "destination": "/api/index?__route=/docs/$1" },
+    { "source": "/redoc", "destination": "/api/index?__route=/redoc" },
+    { "source": "/openapi.json", "destination": "/api/index?__route=/openapi.json" },
+    { "source": "/health", "destination": "/api/index?__route=/health" }
   ]
 }

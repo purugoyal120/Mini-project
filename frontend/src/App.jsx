@@ -64,23 +64,42 @@ export default function App() {
     fetchDashboardData();
   }, []);
 
+  const safeJson = async (url, fallback) => {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return fallback;
+      const data = await res.json();
+      return data;
+    } catch {
+      return fallback;
+    }
+  };
+
   const fetchDashboardData = async () => {
     try {
       const [statsRes, apisRes, adpRes, testsRes, sumRes] = await Promise.all([
-        fetch('/api/dashboard/stats').then(r => r.json()),
-        fetch('/api/apis').then(r => r.json()),
-        fetch('/api/adapters').then(r => r.json()),
-        fetch('/api/tests/runs?limit=15').then(r => r.json()),
-        fetch('/api/tests/summary').then(r => r.json()),
+        safeJson('/api/dashboard/stats', null),
+        safeJson('/api/apis', []),
+        safeJson('/api/adapters', []),
+        safeJson('/api/tests/runs?limit=15', []),
+        safeJson('/api/tests/summary', null),
       ]);
-      setStats(statsRes);
-      setApis(apisRes);
-      setAdapters(adpRes);
-      setTestRuns(testsRes);
-      setTestSummary(sumRes);
+      if (statsRes && typeof statsRes === 'object' && Array.isArray(statsRes.recent_activities)) {
+        setStats(statsRes);
+      }
+      const safeApis = Array.isArray(apisRes) ? apisRes : [];
+      const safeAdapters = Array.isArray(adpRes) ? adpRes : [];
+      const safeTests = Array.isArray(testsRes) ? testsRes : [];
 
-      if (apisRes.length > 0 && !apisRes.find(a => a.id.toString() === selectedApiId)) {
-        setSelectedApiId(apisRes[0].id.toString());
+      setApis(safeApis);
+      setAdapters(safeAdapters);
+      setTestRuns(safeTests);
+      if (sumRes && typeof sumRes === 'object' && typeof sumRes.pass_rate !== 'undefined') {
+        setTestSummary(sumRes);
+      }
+
+      if (safeApis.length > 0 && !safeApis.find(a => a.id.toString() === selectedApiId)) {
+        setSelectedApiId(safeApis[0].id.toString());
       }
     } catch (err) {
       console.error('Failed to load dashboard data:', err);
@@ -95,22 +114,21 @@ export default function App() {
       setDiffNewVer('');
       return;
     }
-    fetch(`/api/apis/${selectedApiId}/versions`)
-      .then(r => r.json())
+    safeJson(`/api/apis/${selectedApiId}/versions`, [])
       .then(data => {
-        setVersions(data);
-        if (data.length >= 2) {
-          setDiffOldVer(data[data.length - 1].id.toString());
-          setDiffNewVer(data[0].id.toString());
-        } else if (data.length === 1) {
-          setDiffOldVer(data[0].id.toString());
-          setDiffNewVer(data[0].id.toString());
+        const list = Array.isArray(data) ? data : [];
+        setVersions(list);
+        if (list.length >= 2) {
+          setDiffOldVer(list[list.length - 1].id.toString());
+          setDiffNewVer(list[0].id.toString());
+        } else if (list.length === 1) {
+          setDiffOldVer(list[0].id.toString());
+          setDiffNewVer(list[0].id.toString());
         } else {
           setDiffOldVer('');
           setDiffNewVer('');
         }
-      })
-      .catch(() => setVersions([]));
+      });
 
     setDirectResponse(null);
     setProxyResponse(null);
