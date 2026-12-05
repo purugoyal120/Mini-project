@@ -9,7 +9,7 @@ if db_file.exists():
     except Exception as e:
         print("Note: Could not delete old db file:", e)
 
-from backend.app.database.db import init_db, get_db
+from backend.app.database.db import init_db, get_db, DEFAULT_SEED_REVISION
 from backend.app.services.diff_engine import compare_specs
 from backend.app.services.adapter_service import generate_deterministic_adapter
 
@@ -24,6 +24,7 @@ cur.execute("DELETE FROM adapters")
 cur.execute("DELETE FROM changes")
 cur.execute("DELETE FROM spec_versions")
 cur.execute("DELETE FROM apis")
+cur.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('revision', ?)", (DEFAULT_SEED_REVISION,))
 
 samples_dir = Path("samples")
 

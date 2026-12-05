@@ -1,6 +1,24 @@
 import React, { useState, useEffect, useRef } from 'react';
 
+const SYNC_STORAGE_KEY = 'apibridge_sync_state';
+
+const readStoredSyncState = () => {
+  try {
+    const raw = sessionStorage.getItem(SYNC_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.revision && parsed.snapshot) {
+      return parsed;
+    }
+  } catch {}
+  return null;
+};
+
 export default function App() {
+  const initialSync = readStoredSyncState();
+  const revisionRef = useRef(initialSync?.revision || null);
+  const snapshotRef = useRef(initialSync?.snapshot || null);
+
   const [activeTab, setActiveTab] = useState('dashboard');
   const [stats, setStats] = useState({
     total_apis: 0,
@@ -60,49 +78,125 @@ export default function App() {
     setTimeout(() => setNotification(null), 4000);
   };
 
+  const persistSyncState = (revision, snapshot = snapshotRef.current) => {
+    if (revision) {
+      revisionRef.current = revision;
+    }
+    if (snapshot) {
+      snapshotRef.current = revision ? { ...snapshot, revision } : snapshot;
+    }
+    try {
+      if (revisionRef.current && snapshotRef.current) {
+        sessionStorage.setItem(
+          SYNC_STORAGE_KEY,
+          JSON.stringify({ revision: revisionRef.current, snapshot: snapshotRef.current })
+        );
+      }
+    } catch {}
+  };
+
+  const apiFetch = async (url, options = {}, retries = 6) => {
+    const headers = { ...(options.headers || {}) };
+    if (revisionRef.current) {
+      headers['X-APIBridge-Revision'] = revisionRef.current;
+    }
+    const res = await fetch(url, { ...options, headers, cache: 'no-store' });
+
+    if (res.status === 409 && snapshotRef.current && retries > 0) {
+      let errBody = null;
+      try {
+        errBody = await res.clone().json();
+      } catch {}
+      if (errBody?.code === 'RESYNC_REQUIRED') {
+        try {
+          await fetch('/api/state/import', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            cache: 'no-store',
+            body: JSON.stringify({ snapshot: snapshotRef.current }),
+          });
+        } catch {}
+        return apiFetch(url, options, retries - 1);
+      }
+    }
+
+    const respRev = res.headers.get('x-apibridge-revision');
+    if (res.ok && respRev) {
+      persistSyncState(respRev, snapshotRef.current);
+    }
+    return res;
+  };
+
+  const syncVersionsFromSnapshot = (apiId, snapshotObj) => {
+    if (!apiId || !snapshotObj?.spec_versions) {
+      setVersions([]);
+      setDiffOldVer('');
+      setDiffNewVer('');
+      return;
+    }
+    const list = snapshotObj.spec_versions
+      .filter(v => v.api_id.toString() === apiId.toString())
+      .sort((a, b) => b.id - a.id);
+    setVersions(list);
+    if (list.length >= 2) {
+      setDiffOldVer(list[list.length - 1].id.toString());
+      setDiffNewVer(list[0].id.toString());
+    } else if (list.length === 1) {
+      setDiffOldVer(list[0].id.toString());
+      setDiffNewVer(list[0].id.toString());
+    } else {
+      setDiffOldVer('');
+      setDiffNewVer('');
+    }
+  };
+
+  const upsertSnapshotAdapter = (adp) => {
+    if (!snapshotRef.current || !adp) return;
+    const rev = revisionRef.current || snapshotRef.current.revision;
+    const existing = snapshotRef.current.adapters || [];
+    const nextAdapters = existing.some(a => a.id === adp.id)
+      ? existing.map(a => (a.id === adp.id ? adp : a))
+      : [adp, ...existing];
+    persistSyncState(rev, { ...snapshotRef.current, revision: rev, adapters: nextAdapters });
+  };
+
   useEffect(() => {
     fetchDashboardData();
   }, []);
 
-  const safeJson = async (url, fallback) => {
-    try {
-      const res = await fetch(url);
-      if (!res.ok) return fallback;
-      const data = await res.json();
-      return data;
-    } catch {
-      return fallback;
-    }
-  };
-
   const fetchDashboardData = async (overrideApiId = undefined) => {
     try {
-      const [statsRes, apisRes, adpRes, testsRes, sumRes] = await Promise.all([
-        safeJson('/api/dashboard/stats', null),
-        safeJson('/api/apis', []),
-        safeJson('/api/adapters', []),
-        safeJson('/api/tests/runs?limit=15', []),
-        safeJson('/api/tests/summary', null),
-      ]);
-      if (statsRes && typeof statsRes === 'object' && Array.isArray(statsRes.recent_activities)) {
-        setStats(statsRes);
+      const res = await apiFetch('/api/dashboard/bootstrap');
+      if (!res.ok) return;
+      const boot = await res.json();
+
+      if (boot.snapshot) {
+        persistSyncState(boot.revision || boot.snapshot.revision, boot.snapshot);
       }
-      const safeApis = Array.isArray(apisRes) ? apisRes : [];
-      const safeAdapters = Array.isArray(adpRes) ? adpRes : [];
-      const safeTests = Array.isArray(testsRes) ? testsRes : [];
+
+      if (boot.stats && typeof boot.stats === 'object' && Array.isArray(boot.stats.recent_activities)) {
+        setStats(boot.stats);
+      }
+      const safeApis = Array.isArray(boot.apis) ? boot.apis : [];
+      const safeAdapters = Array.isArray(boot.adapters) ? boot.adapters : [];
+      const safeTests = Array.isArray(boot.test_runs) ? boot.test_runs : [];
 
       setApis(safeApis);
       setAdapters(safeAdapters);
       setTestRuns(safeTests);
-      if (sumRes && typeof sumRes === 'object' && typeof sumRes.pass_rate !== 'undefined') {
-        setTestSummary(sumRes);
+      if (boot.test_summary && typeof boot.test_summary === 'object' && typeof boot.test_summary.pass_rate !== 'undefined') {
+        setTestSummary(boot.test_summary);
       }
 
-      const activeId = overrideApiId !== undefined ? overrideApiId : selectedApiId;
-      if (safeApis.length > 0 && !safeApis.find(a => a.id.toString() === activeId)) {
-        setSelectedApiId(safeApis[0].id.toString());
-      } else if (safeApis.length === 0) {
-        setSelectedApiId('');
+      const candidate = overrideApiId !== undefined ? overrideApiId : selectedApiId;
+      let resolvedId = '';
+      if (safeApis.length > 0) {
+        const matched = candidate && safeApis.find(a => a.id.toString() === candidate.toString());
+        resolvedId = matched ? matched.id.toString() : safeApis[0].id.toString();
+      }
+      setSelectedApiId(resolvedId);
+      if (boot.snapshot) {
+        syncVersionsFromSnapshot(resolvedId, boot.snapshot);
       }
     } catch (err) {
       console.error('Failed to load dashboard data:', err);
@@ -119,32 +213,40 @@ export default function App() {
       setProxyPath('');
       return;
     }
-    safeJson(`/api/apis/${selectedApiId}/versions`, [])
-      .then(data => {
-        const list = Array.isArray(data) ? data : [];
-        setVersions(list);
-        if (list.length >= 2) {
-          setDiffOldVer(list[list.length - 1].id.toString());
-          setDiffNewVer(list[0].id.toString());
-        } else if (list.length === 1) {
-          setDiffOldVer(list[0].id.toString());
-          setDiffNewVer(list[0].id.toString());
-        } else {
-          setDiffOldVer('');
-          setDiffNewVer('');
-        }
-      });
+
+    if (snapshotRef.current?.spec_versions) {
+      syncVersionsFromSnapshot(selectedApiId, snapshotRef.current);
+    } else {
+      apiFetch(`/api/apis/${selectedApiId}/versions`)
+        .then(r => (r.ok ? r.json() : []))
+        .then(data => {
+          const list = Array.isArray(data) ? data : [];
+          setVersions(list);
+          if (list.length >= 2) {
+            setDiffOldVer(list[list.length - 1].id.toString());
+            setDiffNewVer(list[0].id.toString());
+          } else if (list.length === 1) {
+            setDiffOldVer(list[0].id.toString());
+            setDiffNewVer(list[0].id.toString());
+          } else {
+            setDiffOldVer('');
+            setDiffNewVer('');
+          }
+        })
+        .catch(() => {});
+    }
 
     const serviceAdapters = adapters.filter(a => a.api_id.toString() === selectedApiId.toString());
     const preferred = serviceAdapters.find(a => a.status === 'APPROVED') || serviceAdapters[0] || null;
+    const selectedObj = apis.find(a => a.id.toString() === selectedApiId.toString());
     setSelectedAdapter(preferred);
     if (preferred) {
       setProxyPath(preferred.old_endpoint);
-    } else if (selectedApiId === '2') {
+    } else if (selectedObj?.name === 'E-Commerce Catalog Service') {
       setProxyPath('/products');
-    } else if (selectedApiId === '3') {
+    } else if (selectedObj?.name === 'Core Banking Accounts Service') {
       setProxyPath('/accounts');
-    } else if (selectedApiId === '1') {
+    } else if (selectedObj?.name === 'User Management Service') {
       setProxyPath('/users');
     } else {
       setProxyPath('');
@@ -200,7 +302,7 @@ export default function App() {
       return;
     }
     try {
-      const res = await fetch('/api/apis', {
+      const res = await apiFetch('/api/apis', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -211,12 +313,16 @@ export default function App() {
       });
       if (res.ok) {
         const created = await res.json();
+        const rev = res.headers.get('x-apibridge-revision') || revisionRef.current;
+        if (snapshotRef.current) {
+          const nextApis = [...(snapshotRef.current.apis || []).filter(a => a.id !== created.id), created];
+          persistSyncState(rev, { ...snapshotRef.current, revision: rev, apis: nextApis });
+        }
         notify(`Service '${created.name}' registered (ID: ${created.id})`);
         setNewApiName('');
         setNewApiDesc('');
         setNewApiBaseUrl('');
-        await fetchDashboardData();
-        setSelectedApiId(created.id.toString());
+        await fetchDashboardData(created.id.toString());
       } else {
         const err = await res.json();
         notify(err.detail || 'Registration failed', 'error');
@@ -230,14 +336,20 @@ export default function App() {
     e.preventDefault();
     if (!selectedApiId) return;
     try {
-      const res = await fetch(`/api/apis/${selectedApiId}`, {
+      const res = await apiFetch(`/api/apis/${selectedApiId}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ base_url: editBaseUrl.trim() }),
       });
       if (res.ok) {
+        const updated = await res.json();
+        const rev = res.headers.get('x-apibridge-revision') || revisionRef.current;
+        if (snapshotRef.current) {
+          const nextApis = (snapshotRef.current.apis || []).map(a => (a.id === updated.id ? updated : a));
+          persistSyncState(rev, { ...snapshotRef.current, revision: rev, apis: nextApis });
+        }
         notify(editBaseUrl.trim() ? `Upstream URL updated to ${editBaseUrl.trim()}` : 'Switched back to built-in Mock Engine');
-        fetchDashboardData();
+        await fetchDashboardData(selectedApiId);
       } else {
         const err = await res.json();
         notify(err.detail || 'Update failed', 'error');
@@ -250,9 +362,21 @@ export default function App() {
   const handleDeleteCurrentApi = async () => {
     if (!selectedApiId) return;
     if (!window.confirm(`Delete '${currentApi.name}' and all its versions/adapters?`)) return;
+    const deletedId = parseInt(selectedApiId, 10);
     try {
-      const res = await fetch(`/api/apis/${selectedApiId}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/apis/${selectedApiId}`, { method: 'DELETE' });
       if (res.ok) {
+        const rev = res.headers.get('x-apibridge-revision') || revisionRef.current;
+        if (snapshotRef.current) {
+          persistSyncState(rev, {
+            ...snapshotRef.current,
+            revision: rev,
+            apis: (snapshotRef.current.apis || []).filter(a => a.id !== deletedId),
+            spec_versions: (snapshotRef.current.spec_versions || []).filter(v => v.api_id !== deletedId),
+            changes: (snapshotRef.current.changes || []).filter(c => c.api_id !== deletedId),
+            adapters: (snapshotRef.current.adapters || []).filter(a => a.api_id !== deletedId),
+          });
+        }
         notify(`Deleted service '${currentApi.name}'`);
         setSelectedApiId('');
         await fetchDashboardData('');
@@ -284,11 +408,13 @@ export default function App() {
     setUploading(true);
     try {
       let res;
+      let rawSpecText = '';
       if (uploadFile) {
+        rawSpecText = await uploadFile.text();
         const formData = new FormData();
         formData.append('version_tag', uploadVersionTag.trim());
         formData.append('file', uploadFile);
-        res = await fetch(`/api/apis/${selectedApiId}/versions/upload-file`, {
+        res = await apiFetch(`/api/apis/${selectedApiId}/versions/upload-file`, {
           method: 'POST',
           body: formData,
         });
@@ -299,14 +425,30 @@ export default function App() {
           notify(msg, 'error');
           return;
         }
-        res = await fetch(`/api/apis/${selectedApiId}/versions`, {
+        rawSpecText = uploadSpecContent.trim();
+        res = await apiFetch(`/api/apis/${selectedApiId}/versions`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ version_tag: uploadVersionTag.trim(), spec_content: uploadSpecContent.trim() }),
+          body: JSON.stringify({ version_tag: uploadVersionTag.trim(), spec_content: rawSpecText }),
         });
       }
 
       if (res.ok) {
+        const createdVer = await res.json();
+        const rev = res.headers.get('x-apibridge-revision') || revisionRef.current;
+        if (snapshotRef.current) {
+          const nextVersions = [
+            ...(snapshotRef.current.spec_versions || []).filter(v => v.id !== createdVer.id),
+            {
+              id: createdVer.id,
+              api_id: createdVer.api_id,
+              version_tag: createdVer.version_tag,
+              raw_spec: rawSpecText,
+              created_at: createdVer.created_at,
+            },
+          ];
+          persistSyncState(rev, { ...snapshotRef.current, revision: rev, spec_versions: nextVersions });
+        }
         const tag = uploadVersionTag.trim();
         const msg = `Version '${tag}' uploaded and indexed for ${currentApi.name}.`;
         setUploadFeedback({ type: 'success', msg });
@@ -316,13 +458,7 @@ export default function App() {
         setUploadFile(null);
         if (fileInputRef.current) fileInputRef.current.value = '';
 
-        const vRes = await fetch(`/api/apis/${selectedApiId}/versions`).then(r => r.json());
-        setVersions(vRes);
-        if (vRes.length >= 2) {
-          setDiffOldVer(vRes[vRes.length - 1].id.toString());
-          setDiffNewVer(vRes[0].id.toString());
-        }
-        await fetchDashboardData();
+        await fetchDashboardData(selectedApiId);
       } else {
         let errDetail = 'Upload failed';
         try {
@@ -345,7 +481,14 @@ export default function App() {
 
   const handleInspectSpec = async (versionId, versionTag) => {
     try {
-      const res = await fetch(`/api/apis/${selectedApiId}/versions/${versionId}`);
+      const cachedVer = snapshotRef.current?.spec_versions?.find(
+        v => v.id === versionId && v.api_id.toString() === selectedApiId?.toString()
+      );
+      if (cachedVer?.raw_spec) {
+        setSpecViewerContent({ tag: versionTag, spec: cachedVer.raw_spec });
+        return;
+      }
+      const res = await apiFetch(`/api/apis/${selectedApiId}/versions/${versionId}`);
       if (res.ok) {
         const data = await res.json();
         setSpecViewerContent({ tag: versionTag, spec: data.raw_spec });
@@ -363,21 +506,37 @@ export default function App() {
       return;
     }
     setLoading(true);
+    const apiNum = parseInt(selectedApiId, 10);
+    const oldNum = parseInt(diffOldVer, 10);
+    const newNum = parseInt(diffNewVer, 10);
     try {
-      const res = await fetch('/api/changes/diff', {
+      const res = await apiFetch('/api/changes/diff', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          api_id: parseInt(selectedApiId),
-          old_version_id: parseInt(diffOldVer),
-          new_version_id: parseInt(diffNewVer),
+          api_id: apiNum,
+          old_version_id: oldNum,
+          new_version_id: newNum,
         }),
       });
       if (res.ok) {
         const data = await res.json();
+        const rev = res.headers.get('x-apibridge-revision') || revisionRef.current;
+        if (snapshotRef.current) {
+          const filtered = (snapshotRef.current.changes || []).filter(
+            c => !(c.api_id === apiNum && c.old_version_id === oldNum && c.new_version_id === newNum)
+          );
+          const added = (data.changes || []).map(c => ({
+            ...c,
+            api_id: apiNum,
+            old_version_id: oldNum,
+            new_version_id: newNum,
+          }));
+          persistSyncState(rev, { ...snapshotRef.current, revision: rev, changes: [...filtered, ...added] });
+        }
         setDiffResult(data);
         notify(`AST Diff complete: ${data.summary.breaking} breaking changes detected`);
-        fetchDashboardData();
+        await fetchDashboardData(selectedApiId);
       } else {
         const err = await res.json();
         notify(err.detail || 'Diff failed', 'error');
@@ -393,7 +552,7 @@ export default function App() {
     setLoading(true);
     try {
       const payload = {
-        api_id: parseInt(selectedApiId),
+        api_id: parseInt(selectedApiId, 10),
         old_endpoint: oldEp,
         new_endpoint: newEp,
         method: method,
@@ -401,17 +560,18 @@ export default function App() {
       if (fieldMappings) {
         payload.field_mappings = fieldMappings;
       }
-      const res = await fetch('/api/adapters/generate', {
+      const res = await apiFetch('/api/adapters/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       if (res.ok) {
         const adp = await res.json();
+        upsertSnapshotAdapter(adp);
         setSelectedAdapter(adp);
         notify(`Synthesized Adapter #${adp.id}: ${adp.old_endpoint} → ${adp.new_endpoint}`);
         setActiveTab('adapters');
-        await fetchDashboardData();
+        await fetchDashboardData(selectedApiId);
       } else {
         const err = await res.json();
         notify(err.detail || 'Failed to generate adapter', 'error');
@@ -426,16 +586,17 @@ export default function App() {
   const handleSaveAdapterCode = async () => {
     if (!selectedAdapter) return;
     try {
-      const res = await fetch(`/api/adapters/${selectedAdapter.id}`, {
+      const res = await apiFetch(`/api/adapters/${selectedAdapter.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ adapter_code: editedAdapterCode }),
       });
       if (res.ok) {
         const updated = await res.json();
+        upsertSnapshotAdapter(updated);
         setSelectedAdapter(updated);
         notify(`Adapter #${updated.id} saved & passed AST security validation`);
-        fetchDashboardData();
+        await fetchDashboardData(selectedApiId);
       } else {
         const err = await res.json();
         notify(err.detail || 'Code validation failed', 'error');
@@ -447,14 +608,15 @@ export default function App() {
 
   const handleApproveAdapter = async (adapterId) => {
     try {
-      const res = await fetch(`/api/adapters/${adapterId}/approve`, { method: 'POST' });
+      const res = await apiFetch(`/api/adapters/${adapterId}/approve`, { method: 'POST' });
       if (res.ok) {
         const updated = await res.json();
+        upsertSnapshotAdapter(updated);
         notify(`Adapter #${adapterId} approved and active in proxy`);
         setSelectedAdapter(updated);
         if (updated.old_endpoint) setProxyPath(updated.old_endpoint);
         if (updated.method) setProxyMethod(updated.method);
-        fetchDashboardData();
+        await fetchDashboardData(selectedApiId);
       }
     } catch {
       notify('Approval request failed', 'error');
@@ -463,14 +625,15 @@ export default function App() {
 
   const handleRejectAdapter = async (adapterId) => {
     try {
-      const res = await fetch(`/api/adapters/${adapterId}/reject`, { method: 'POST' });
+      const res = await apiFetch(`/api/adapters/${adapterId}/reject`, { method: 'POST' });
       if (res.ok) {
         const updated = await res.json();
+        upsertSnapshotAdapter(updated);
         notify(`Adapter #${adapterId} rejected and deactivated`);
         setSelectedAdapter(updated);
         if (updated.old_endpoint) setProxyPath(updated.old_endpoint);
         if (updated.method) setProxyMethod(updated.method);
-        fetchDashboardData();
+        await fetchDashboardData(selectedApiId);
       }
     } catch {
       notify('Reject request failed', 'error');
@@ -481,11 +644,24 @@ export default function App() {
     setLoading(true);
     try {
       const url = selectedApiId ? `/api/tests/run?api_id=${selectedApiId}` : '/api/tests/run';
-      const res = await fetch(url, { method: 'POST' });
+      const res = await apiFetch(url, { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
+        const rev = res.headers.get('x-apibridge-revision') || revisionRef.current;
+        if (snapshotRef.current && Array.isArray(data.results)) {
+          const nextRuns = [
+            ...(snapshotRef.current.test_runs || []),
+            ...data.results.map(r => ({
+              adapter_id: r.adapter_id || null,
+              test_name: r.test_name,
+              status: r.status,
+              details: r.details,
+            })),
+          ];
+          persistSyncState(rev, { ...snapshotRef.current, revision: rev, test_runs: nextRuns });
+        }
         notify(`Test Suite Complete: ${data.passed}/${data.total_tests} Passed (${data.pass_rate_percent}%)`, data.failed > 0 ? 'error' : 'success');
-        fetchDashboardData();
+        await fetchDashboardData(selectedApiId);
       }
     } catch {
       notify('Test execution failed', 'error');
@@ -497,8 +673,18 @@ export default function App() {
   const handleResetDatabase = async () => {
     if (!window.confirm('Reset all database tables to blank? You can restore samples or upload custom specs anytime.')) return;
     try {
-      const res = await fetch('/api/database/reset', { method: 'POST' });
+      const res = await apiFetch('/api/database/reset', { method: 'POST' });
       if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const blankSnapshot = data.snapshot || {
+          revision: data.revision || revisionRef.current,
+          apis: [],
+          spec_versions: [],
+          changes: [],
+          adapters: [],
+          test_runs: [],
+        };
+        persistSyncState(data.revision || blankSnapshot.revision, blankSnapshot);
         notify('Database reset to blank state');
         setStats({
           total_apis: 0,
@@ -512,6 +698,8 @@ export default function App() {
         setApis([]);
         setSelectedApiId('');
         setVersions([]);
+        setDiffOldVer('');
+        setDiffNewVer('');
         setDiffResult(null);
         setAdapters([]);
         setSelectedAdapter(null);
@@ -522,7 +710,6 @@ export default function App() {
         setProxyResponse(null);
         setTestRuns([]);
         setTestSummary({ pass_rate: 100, total_runs: 0 });
-        await fetchDashboardData('');
       }
     } catch {
       notify('Reset failed', 'error');
@@ -531,10 +718,14 @@ export default function App() {
 
   const handleSeedDatabase = async () => {
     try {
-      const res = await fetch('/api/database/seed', { method: 'POST' });
+      const res = await apiFetch('/api/database/seed', { method: 'POST' });
       if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (data.snapshot) {
+          persistSyncState(data.revision || data.snapshot.revision, data.snapshot);
+        }
         notify('Loaded 3 sample services successfully');
-        await fetchDashboardData('');
+        await fetchDashboardData('1');
       } else {
         const err = await res.json().catch(() => ({}));
         notify(err.detail || 'Seed failed', 'error');
@@ -559,11 +750,14 @@ export default function App() {
     const startTime = performance.now();
     const clean = (proxyPath || '').trim();
     const pathFormatted = clean.startsWith('/') ? clean : `/${clean}`;
-    const targetUrl = currentApi.base_url
+    const isExternal = Boolean(currentApi.base_url);
+    const targetUrl = isExternal
       ? `${currentApi.base_url}${pathFormatted}`
       : `/mock/${selectedApiId}${pathFormatted}`;
     try {
-      const res = await fetch(targetUrl, _buildRequestOptions());
+      const res = isExternal
+        ? await fetch(targetUrl, _buildRequestOptions())
+        : await apiFetch(targetUrl, _buildRequestOptions());
       let data;
       try {
         data = await res.json();
@@ -596,7 +790,7 @@ export default function App() {
     const pathFormatted = clean.startsWith('/') ? clean : `/${clean}`;
     const url = `/proxy/${selectedApiId}${pathFormatted}`;
     try {
-      const res = await fetch(url, _buildRequestOptions());
+      const res = await apiFetch(url, _buildRequestOptions());
       let data;
       try {
         data = await res.json();

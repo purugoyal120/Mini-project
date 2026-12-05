@@ -169,3 +169,90 @@ def test_markdown_fenced_spec_upload():
     if res.status_code == 201:
         assert "/ping" in res.json()["raw_spec"]
     client.delete(f"/api/apis/{api_id}")
+
+
+def test_serverless_multi_container_revision_resync(tmp_path, monkeypatch):
+    """
+    Simulates two independent serverless containers (Lambda A and Lambda B) with
+    separate SQLite files to verify Reset -> Register -> Upload -> Bootstrap stay
+    100% consistent and never leak sample data back from stale containers.
+    """
+    import backend.app.database.db as db_mod
+
+    lambda_a_db = tmp_path / "lambda_a.db"
+    lambda_b_db = tmp_path / "lambda_b.db"
+
+    # 1. Lambda A resets DB to blank state
+    monkeypatch.setattr(db_mod, "TEST_DB_PATH", lambda_a_db)
+    init_db()
+    seed_res = client.post("/api/database/seed")
+    assert seed_res.status_code == 200
+    assert len(client.get("/api/apis").json()) == 3
+
+    reset_res = client.post("/api/database/reset")
+    assert reset_res.status_code == 200
+    reset_data = reset_res.json()
+    rev_blank = reset_data["revision"]
+    blank_snapshot = reset_data["snapshot"]
+    assert blank_snapshot["apis"] == []
+
+    # 2. Request lands on stale Lambda B (still holding 3 sample services)
+    monkeypatch.setattr(db_mod, "TEST_DB_PATH", lambda_b_db)
+    init_db()
+    client.post("/api/database/seed")
+    assert len(client.get("/api/apis").json()) == 3
+
+    # With X-APIBridge-Revision from Lambda A, Lambda B detects skew -> 409 RESYNC_REQUIRED
+    conflict_res = client.post(
+        "/api/apis",
+        headers={"X-APIBridge-Revision": rev_blank},
+        json={"name": "Courier Service", "description": "Live tracking API"},
+    )
+    assert conflict_res.status_code == 409
+    assert conflict_res.json()["code"] == "RESYNC_REQUIRED"
+
+    # 3. Client pushes blank_snapshot via /api/state/import, then retries registration
+    imp_res = client.post("/api/state/import", json={"snapshot": blank_snapshot})
+    assert imp_res.status_code == 200
+    assert imp_res.json()["revision"] == rev_blank
+
+    reg_res = client.post(
+        "/api/apis",
+        headers={"X-APIBridge-Revision": rev_blank},
+        json={"name": "Courier Service", "description": "Live tracking API"},
+    )
+    assert reg_res.status_code == 201
+    created_api = reg_res.json()
+    rev_after_reg = reg_res.headers.get("x-apibridge-revision")
+    assert rev_after_reg and rev_after_reg != rev_blank
+    assert created_api["name"] == "Courier Service"
+
+    # Verify NO sample services leaked back into Lambda B
+    boot_res = client.get("/api/dashboard/bootstrap", headers={"X-APIBridge-Revision": rev_after_reg})
+    assert boot_res.status_code == 200
+    boot = boot_res.json()
+    assert [a["name"] for a in boot["apis"]] == ["Courier Service"]
+
+    # 4. Subsequent Upload Contract hits Lambda A (still blank at rev_blank) -> auto-syncs snapshot -> succeeds
+    updated_snapshot = boot["snapshot"]
+    monkeypatch.setattr(db_mod, "TEST_DB_PATH", lambda_a_db)
+    spec_payload = {
+        "version_tag": "1.0.0",
+        "spec_content": json.dumps({"openapi": "3.0.0", "paths": {"/track": {"get": {"responses": {"200": {"description": "ok"}}}}}}),
+    }
+    stale_up = client.post(
+        f"/api/apis/{created_api['id']}/versions",
+        headers={"X-APIBridge-Revision": rev_after_reg},
+        json=spec_payload,
+    )
+    assert stale_up.status_code == 409
+
+    assert client.post("/api/state/import", json={"snapshot": updated_snapshot}).status_code == 200
+    up_ok = client.post(
+        f"/api/apis/{created_api['id']}/versions",
+        headers={"X-APIBridge-Revision": rev_after_reg},
+        json=spec_payload,
+    )
+    assert up_ok.status_code == 201
+    assert up_ok.json()["api_id"] == created_api["id"]
+

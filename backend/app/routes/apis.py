@@ -3,12 +3,19 @@ API Registration and Specification Version Management Routes.
 Handles creating APIs, uploading OpenAPI specs, and retrieving dashboard statistics.
 """
 
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, status
-from typing import List, Optional
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Request, status
+from typing import List, Optional, Dict, Any
 from pathlib import Path
 import json
 
-from ..database.db import get_db, init_db
+from ..database.db import (
+    get_db,
+    init_db,
+    get_db_revision,
+    bump_db_revision,
+    export_db_snapshot,
+    import_db_snapshot,
+)
 from ..schemas.models import (
     ApiCreate,
     ApiUpdate,
@@ -91,6 +98,51 @@ def get_dashboard_stats():
         total_adapters=total_adapters,
         recent_activities=activities,
     )
+
+
+@router.get("/dashboard/bootstrap")
+def get_dashboard_bootstrap():
+    """
+    Single-call consolidated bootstrap endpoint returning stats, APIs, adapters,
+    test runs/summary, and portable workspace snapshot in one request.
+    Prevents multi-request serverless lambda divergence.
+    """
+    from .adapters import list_adapters
+    from .tests_runner import list_test_runs, get_test_summary
+
+    stats = get_dashboard_stats()
+    apis_list = list_apis()
+    adapters_list = list_adapters(api_id=None, status=None)
+    runs_list = list_test_runs(limit=15)
+    summary = get_test_summary()
+    snapshot = export_db_snapshot()
+
+    return {
+        "revision": snapshot["revision"],
+        "stats": stats.model_dump() if hasattr(stats, "model_dump") else stats.dict(),
+        "apis": [a.model_dump() if hasattr(a, "model_dump") else a.dict() for a in apis_list],
+        "adapters": [ad.model_dump() if hasattr(ad, "model_dump") else ad.dict() for ad in adapters_list],
+        "test_runs": runs_list,
+        "test_summary": summary,
+        "snapshot": snapshot,
+    }
+
+
+@router.get("/state/export")
+def export_workspace_state():
+    """Exports the complete workspace SQLite snapshot + revision."""
+    return export_db_snapshot()
+
+
+@router.post("/state/import")
+async def import_workspace_state(request: Request):
+    """Restores a client workspace snapshot into this instance's SQLite DB."""
+    payload = await request.json()
+    snapshot = payload.get("snapshot") if isinstance(payload, dict) and "snapshot" in payload else payload
+    if not isinstance(snapshot, dict):
+        raise HTTPException(status_code=400, detail="Invalid workspace snapshot payload.")
+    rev = import_db_snapshot(snapshot)
+    return {"message": "Workspace state synchronized.", "revision": rev}
 
 
 # ---------------------------------------------------------
@@ -342,7 +394,13 @@ def reset_database():
     cursor.execute("DELETE FROM apis")
     conn.commit()
     conn.close()
-    return {"message": "Database reset to blank successfully. Ready for live ingestion."}
+    rev = bump_db_revision()
+    snapshot = export_db_snapshot()
+    return {
+        "message": "Database reset to blank successfully. Ready for live ingestion.",
+        "revision": rev,
+        "snapshot": snapshot,
+    }
 
 
 @router.post("/database/seed")
@@ -469,7 +527,13 @@ def seed_database():
 
         conn.commit()
         conn.close()
-        return {"message": "Database seeded with 3 diverse services successfully."}
+        rev = bump_db_revision()
+        snapshot = export_db_snapshot()
+        return {
+            "message": "Database seeded with 3 diverse services successfully.",
+            "revision": rev,
+            "snapshot": snapshot,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Database seed failed: {str(e)}")
 

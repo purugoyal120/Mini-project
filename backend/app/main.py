@@ -3,14 +3,14 @@ APIBridge AI - Main FastAPI Application
 Entry point for the backend server.
 """
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from .database.db import init_db
+from .database.db import init_db, get_db_revision, bump_db_revision, DEFAULT_SEED_REVISION
 from .routes import apis, changes, adapters, proxy, tests_runner
 
 
@@ -22,12 +22,12 @@ async def lifespan(app: FastAPI):
     """
     print("[APIBridge AI] Initializing database tables...")
     init_db()
-    # Auto-seed sample services if database is clean/empty
+    # Auto-seed sample services ONLY if database is brand-new/clean seed state
     from .database.db import get_db
     conn = get_db()
     c = conn.cursor()
     c.execute("SELECT COUNT(*) AS cnt FROM apis")
-    if c.fetchone()["cnt"] == 0:
+    if c.fetchone()["cnt"] == 0 and get_db_revision() == DEFAULT_SEED_REVISION:
         print("[APIBridge AI] Empty database detected. Auto-seeding 3 sample services...")
         conn.close()
         from .routes.apis import seed_database
@@ -50,13 +50,61 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Enable CORS (Cross-Origin Resource Sharing) so React frontend can communicate seamlessly
+
+@app.middleware("http")
+async def revision_sync_middleware(request: Request, call_next):
+    """
+    Ensures multi-container serverless deployments (e.g. Vercel) stay consistent.
+    Clients send X-APIBridge-Revision; if a cold or stale container has a different
+    SQLite revision, it replies 409 RESYNC_REQUIRED so the client syncs it via
+    /api/state/import before retrying.
+    """
+    path = request.url.path
+    is_tracked = path.startswith("/api/") or path.startswith("/proxy/") or path.startswith("/mock/")
+    if not is_tracked:
+        return await call_next(request)
+
+    skip_check = path.startswith("/api/state/") or path in ("/api/database/reset", "/api/database/seed")
+    req_rev = request.headers.get("x-apibridge-revision")
+    if req_rev and not skip_check:
+        current_rev = get_db_revision()
+        if req_rev != current_rev:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": "Instance resync required",
+                    "code": "RESYNC_REQUIRED",
+                    "instance_revision": current_rev,
+                    "expected_revision": req_rev,
+                },
+            )
+
+    response = await call_next(request)
+
+    if (
+        path.startswith("/api/")
+        and not path.startswith("/api/state/")
+        and not path.startswith("/api/database/")
+        and request.method in ("POST", "PUT", "DELETE", "PATCH")
+        and response.status_code < 400
+    ):
+        rev = bump_db_revision()
+    else:
+        rev = get_db_revision()
+
+    response.headers["X-APIBridge-Revision"] = rev
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# Enable CORS (Cross-Origin Resource Sharing) outermost so even 409 resync responses include headers
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["*"],
 )
 
 # Mount Routes
