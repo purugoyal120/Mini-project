@@ -500,15 +500,29 @@ export default function App() {
       const res = await fetch('/api/database/reset', { method: 'POST' });
       if (res.ok) {
         notify('Database reset to blank state');
+        setStats({
+          total_apis: 0,
+          total_versions: 0,
+          total_changes: 0,
+          breaking_changes: 0,
+          non_breaking_changes: 0,
+          total_adapters: 0,
+          recent_activities: []
+        });
         setApis([]);
         setSelectedApiId('');
         setVersions([]);
         setDiffResult(null);
         setAdapters([]);
         setSelectedAdapter(null);
+        setEditedAdapterCode('');
+        setProxyPath('');
+        setUploadFeedback(null);
         setDirectResponse(null);
         setProxyResponse(null);
-        fetchDashboardData();
+        setTestRuns([]);
+        setTestSummary({ pass_rate: 100, total_runs: 0 });
+        await fetchDashboardData('');
       }
     } catch {
       notify('Reset failed', 'error');
@@ -520,11 +534,7 @@ export default function App() {
       const res = await fetch('/api/database/seed', { method: 'POST' });
       if (res.ok) {
         notify('Loaded 3 sample services successfully');
-        await fetchDashboardData();
-        const apisList = await fetch('/api/apis').then(r => r.json());
-        if (apisList.length > 0) {
-          setSelectedApiId(apisList[0].id.toString());
-        }
+        await fetchDashboardData('');
       } else {
         const err = await res.json().catch(() => ({}));
         notify(err.detail || 'Seed failed', 'error');
@@ -1361,7 +1371,13 @@ export default function App() {
 
                         {isBreaking && (
                           <button
-                            onClick={() => handleGenerateAdapterDynamic(item.endpoint, targetEp, item.method === 'ANY' || item.method === 'ALL' ? 'GET' : item.method)}
+                            onClick={() => {
+                              const inferredMethod =
+                                item.method === 'ANY' || item.method === 'ALL'
+                                  ? diffResult.changes.find(c => !['ANY', 'ALL'].includes(c.method))?.method || 'GET'
+                                  : item.method;
+                              handleGenerateAdapterDynamic(item.endpoint, targetEp, inferredMethod);
+                            }}
                             className="bg-slate-900 hover:bg-black text-white text-xs px-3.5 py-1.5 rounded-lg font-medium transition"
                           >
                             Synthesize Adapter →
